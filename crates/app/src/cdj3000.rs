@@ -19,7 +19,7 @@ use crate::input::{ControlEvent, Event, Screen as TopScreen, UiEvent};
 use crate::screen::ScreenView;
 use crate::settings::{Setting, MENU};
 use crate::taglist::TagList;
-use crate::screen::{bars_to_next, cover, needle_touch, stem_touch, tap, wave_touch, STEM_NAMES};
+use crate::screen::{bars_to_next, cover, fit_size, needle_touch, stem_touch, tap, wave_touch};
 use crate::settings::Settings;
 use crate::snapshot::{DeckSnapshot, SplitMap, StemsState, StemsView};
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Shape, Stroke, Ui, Vec2};
@@ -1131,18 +1131,24 @@ fn tap_pos(ui: &Ui, r: Rect, name: &str) -> Option<Pos2> {
 
 /// The STEMS panel's keys, measured on OverCue 0.14.6 (unit grid): FULL
 /// MIX, the TOGGLE / VOLUME halves, DRUMS / VOCAL / HARMONICS and EQ.  The
-/// panel has its own spacing, not the BEAT LOOP slots.
-struct StemKeys { full: Rect, toggle: Rect, volume: Rect, stems: [Rect; 3], eq: Rect }
+/// panel has its own spacing, not the BEAT LOOP slots.  A track with four
+/// stems (a stem file, a 4-stem split) gets four narrower keys in the
+/// three's span, the same gap apart; EQ stays where it is.
+struct StemKeys { full: Rect, toggle: Rect, volume: Rect, stems: Vec<Rect>, eq: Rect }
 
-fn stem_keys(lay: &Layout) -> StemKeys {
+fn stem_keys(lay: &Layout, n: usize) -> StemKeys {
     let s = lay.screen.height() / ASPECT.y;
     let (x, y) = (lay.screen.min.x, lay.panel[0].min.y - 383.0 * s);
     let r = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(Pos2::new(x + x0 * s, y + y0 * s), Pos2::new(x + x1 * s, y + y1 * s));
+    // OverCue's three keys: 257–503, 517–763, 777–1023 (246 wide, 14 apart).
+    let (x0, x1, gap) = (257.0, 1023.0, 14.0);
+    let n = n.max(1);
+    let w = (x1 - x0 - gap * (n - 1) as f32) / n as f32;
     StemKeys {
         full: r(18.0, 383.0, 98.0, 467.0),
         toggle: r(116.0, 383.0, 239.0, 423.0),
         volume: r(116.0, 425.0, 239.0, 465.0),
-        stems: [r(257.0, 383.0, 503.0, 467.0), r(517.0, 383.0, 763.0, 467.0), r(777.0, 383.0, 1023.0, 467.0)],
+        stems: (0..n).map(|i| { let a = x0 + i as f32 * (w + gap); r(a, 383.0, a + w, 467.0) }).collect(),
         eq: r(1064.0, 383.0, 1208.0, 467.0),
     }
 }
@@ -1176,7 +1182,8 @@ pub(crate) fn stems_status(v: &StemsView, here: bool) -> Option<String> {
 fn stems_volume_id() -> Id { Id::new("cdj3k-stems-volume") }
 
 /// STEMS, as OverCue draws it: FULL MIX, the TOGGLE / VOLUME selector,
-/// DRUMS / VOCAL / HARMONICS and a grey EQ key (Stems EQ needs a mixer
+/// DRUMS / VOCAL / HARMONICS (or a four-stem track's four keys, named as
+/// its file names them) and a grey EQ key (Stems EQ needs a mixer
 /// OverCue supports; ours does nothing).  TOGGLE: a tap mutes a stem or
 /// brings it back (blue = playing, grey = muted).  VOLUME: each stem is a
 /// horizontal fader, the blue filling from the left to its level; a drag
@@ -1191,7 +1198,7 @@ fn draw_stems_panel(ui: &Ui, ctx: &egui::Context, snap: &DeckSnapshot, lay: &Lay
     let mut volume: bool = ctx.data(|d| d.get_temp(stems_volume_id())).unwrap_or(false);
     if !snap.stems.all_on_or_off() { volume = true; }
     let text_c = if ready { TEXT } else { DIM };
-    let k = stem_keys(lay);
+    let k = stem_keys(lay, snap.stems.count());
 
     // FULL MIX
     if tap(ui, k.full, "cdj-stems-full").0 && ready { out.push(Event::Ui(UiEvent::StemsFullMix)); }
@@ -1211,8 +1218,8 @@ fn draw_stems_panel(ui: &Ui, ctx: &egui::Context, snap: &DeckSnapshot, lay: &Lay
         label(ui, r.center(), Align2::CENTER_CENTER, name, 21.0, u, c);
     }
 
-    // DRUMS / VOCAL / HARMONICS
-    for (i, (name, r)) in STEM_NAMES.iter().zip(k.stems).enumerate() {
+    // DRUMS / VOCAL / HARMONICS, or the four stems
+    for (i, (name, &r)) in snap.stems.labels.iter().zip(&k.stems).enumerate() {
         let g = snap.stems.gains[i];
         if let Some(gain) = stem_touch(ui, r, &format!("cdj-stem{i}"), g, true, !volume, ready) {
             // TOGGLE takes taps only; a drag there changes nothing.
@@ -1223,13 +1230,17 @@ fn draw_stems_panel(ui: &Ui, ctx: &egui::Context, snap: &DeckSnapshot, lay: &Lay
             let fill = if volume { Rect::from_min_max(r.min, Pos2::new(r.min.x + r.width() * g, r.max.y)) } else { r };
             face(ui, fill, lit);
         }
-        label(ui, Pos2::new(r.center().x, r.center().y - 6.0 * u), Align2::CENTER_CENTER, *name, 22.0, u, if here { text_c } else { DIM });
+        // A file's own name can be long: smaller type, and never past the key.
+        let px = fit_size(ui, name, 22.0 * u, r.width() - 12.0 * u) / u;
+        ui.painter().with_clip_rect(r).text(Pos2::new(r.center().x, r.center().y - 6.0 * u), Align2::CENTER_CENTER, name,
+                                            FontId::proportional(px * u), if here { text_c } else { DIM });
     }
+    let (first, last) = (k.stems[0], *k.stems.last().unwrap_or(&k.stems[0]));
 
     // First use: one band across the stem keys says the model is being
     // fetched, how far, and that it is a one-time thing.
     if let Some(note) = snap.stems.state.fetch_note() {
-        let band = Rect::from_min_max(Pos2::new(k.stems[0].min.x, k.stems[0].max.y - 30.0 * u), k.stems[2].max);
+        let band = Rect::from_min_max(Pos2::new(first.min.x, first.max.y - 30.0 * u), last.max);
         ui.painter().rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 200));
         if let StemsState::Downloading(pc) = snap.stems.state {
             let fill = Rect::from_min_size(Pos2::new(band.min.x, band.max.y - 4.0 * u), Vec2::new(band.width() * pc as f32 / 100.0, 4.0 * u));
@@ -1238,7 +1249,7 @@ fn draw_stems_panel(ui: &Ui, ctx: &egui::Context, snap: &DeckSnapshot, lay: &Lay
         label(ui, Pos2::new(band.center().x, band.center().y - 2.0 * u), Align2::CENTER_CENTER, note, 17.0, u, TEXT);
     } else if let Some(status) = stems_status(&snap.stems, here) {
         // Otherwise one line across the keys says how the split is going.
-        let band = Rect::from_min_max(Pos2::new(k.stems[0].min.x, k.stems[0].max.y - 26.0 * u), k.stems[2].max);
+        let band = Rect::from_min_max(Pos2::new(first.min.x, first.max.y - 26.0 * u), last.max);
         ui.painter().rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 170));
         if let StemsState::Splitting(pc) = snap.stems.state {
             let fill = Rect::from_min_size(Pos2::new(band.min.x, band.max.y - 3.0 * u), Vec2::new(band.width() * pc as f32 / 100.0, 3.0 * u));
@@ -2970,7 +2981,7 @@ mod stems_panel_tests {
         snap.stems = StemsView::of(StemsState::Ready);
         click(&ctx, &snap, &lay, lay.stems_key.center());
         assert_eq!(panel(&ctx), Panel::Stems);
-        let keys = stem_keys(&lay);
+        let keys = stem_keys(&lay, 3);
         let drums = keys.stems[0].center();
         let out = click(&ctx, &snap, &lay, drums);
         assert!(matches!(out.as_slice(), [Event::Ui(UiEvent::StemGain { stem: 0, gain })] if *gain == 0.0), "{out:?}");
@@ -2993,7 +3004,7 @@ mod stems_panel_tests {
         let mut snap = DeckSnapshot::test(&tags);
         let mut split = SplitMap::EMPTY;
         for i in 0..SplitMap::BINS / 2 { split.set(i) }
-        snap.stems = StemsView { state: StemsState::Splitting(50), gains: [1.0; 3], split };
+        snap.stems = StemsView { state: StemsState::Splitting(50), split, ..Default::default() };
         snap.total_samples = 1_000_000;
         assert_eq!(split.gaps(), vec![(SplitMap::BINS / 2, SplitMap::BINS)]);
 
@@ -3009,12 +3020,43 @@ mod stems_panel_tests {
         // ... and a tap on DRUMS still mutes them, for when the stems land.
         click(&ctx, &snap, &lay, lay.stems_key.center());
         assert_eq!(panel(&ctx), Panel::Stems);
-        let out = click(&ctx, &snap, &lay, stem_keys(&lay).stems[0].center());
+        let out = click(&ctx, &snap, &lay, stem_keys(&lay, 3).stems[0].center());
         assert!(matches!(out.as_slice(), [Event::Ui(UiEvent::StemGain { stem: 0, gain })] if *gain == 0.0), "{out:?}");
 
         // Fully split: no status line at all, and the stems play everywhere.
         snap.stems = StemsView::of(StemsState::Ready);
         assert!(snap.stems.split_at(0.75) && stems_status(&snap.stems, true).is_none());
+    }
+
+    /// Four stems (a stem file): four keys in the three's span, the same
+    /// gap apart, EQ where it was; each key sets its own stem, and the
+    /// fourth key's level counts for TOGGLE / VOLUME.
+    #[test]
+    fn a_four_stem_track_gets_four_keys() {
+        let tags = opendeck_decode::TrackTags::default();
+        let lay = layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0)), true);
+        let (three, four) = (stem_keys(&lay, 3), stem_keys(&lay, 4));
+        assert_eq!(four.stems.len(), 4);
+        assert_eq!((four.stems[0].min.x, four.stems[3].max.x), (three.stems[0].min.x, three.stems[2].max.x), "the same span");
+        let gap = |k: &StemKeys| k.stems[1].min.x - k.stems[0].max.x;
+        assert!((gap(&four) - gap(&three)).abs() < 0.01, "the same gap");
+        assert!(four.stems.windows(2).all(|w| (w[0].width() - w[1].width()).abs() < 0.01 && w[0].max.x < w[1].min.x));
+        assert_eq!(four.eq, three.eq);
+
+        let ctx = egui::Context::default();
+        let mut snap = DeckSnapshot::test(&tags);
+        snap.stems = StemsView { state: StemsState::Ready, labels: crate::stems::labels(&["DRUMS", "BASS", "SYNTHS", "VOX"]), ..Default::default() };
+        click(&ctx, &snap, &lay, lay.stems_key.center());
+        assert_eq!(panel(&ctx), Panel::Stems);
+        for k in 0..4 {
+            let out = click(&ctx, &snap, &lay, four.stems[k].center());
+            assert!(matches!(out.as_slice(), [Event::Ui(UiEvent::StemGain { stem, gain })] if *stem == k && *gain == 0.0), "key {k}: {out:?}");
+        }
+        snap.stems.gains[3] = 0.5;
+        assert!(snap.stems.changed() && !snap.stems.all_on_or_off(), "the fourth stem's level counts");
+        // A three-stem track ignores a level past its stems.
+        let three_stems = StemsView { gains: [1.0, 1.0, 1.0, 0.0], ..Default::default() };
+        assert!(!three_stems.changed());
     }
 
 }

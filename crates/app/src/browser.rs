@@ -44,6 +44,9 @@ fn is_audio(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str())
         .map(|e| AUDIO_EXTS.iter().any(|a| a.eq_ignore_ascii_case(e)))
         .unwrap_or(false)
+        // A stem file named the older way (`.stem.mp4`); other `.mp4`s are
+        // likely video and stay hidden.
+        || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".stem.mp4"))
 }
 
 /// A linked track's file path (if the server has one) and its beat-grid blob.
@@ -2025,6 +2028,13 @@ impl Browser {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Stem files show in BROWSE under either name; other `.mp4`s don't.
+    #[test]
+    fn stem_files_are_listed() {
+        for n in ["a.stem.m4a", "a.m4a", "A.STEM.MP4", "b.stem.mp4"] { assert!(is_audio(Path::new(n)), "{n}"); }
+        for n in ["clip.mp4", "stem.mp4.txt"] { assert!(!is_audio(Path::new(n)), "{n}"); }
+    }
 
     /// BPM on a CDJ-3000: the tempos, then a tempo's ranges (±0 … ±6), then
     /// the tracks.  Neither level has labels: the tempo ×100 and the range

@@ -46,7 +46,8 @@ pub enum UiEvent {
     PerformMode(PerformMode),
     /// PERFORM: BANK — flip the pads between hot cues A–D and E–H.
     PerformBank,
-    /// Stems: set one stem's level (0 drums, 1 vocal, 2 harmonics; 0..1).
+    /// Stems: set one stem's level (0..1), by its key in bank order (0 drums,
+    /// 1 vocal, 2 harmonics; or a four-stem track's 0–3).
     StemGain { stem: usize, gain: f32 },
     /// Stems: FULL MIX — every stem back to full (the original plays).
     StemsFullMix,

@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Stem files: a Native Instruments `.stem.m4a` (or `.stem.mp4`) plays its
+  own four stems through the existing STEMS controls, with no stick, split
+  or server. The CDJ-3000 panel fits four narrower keys in the span of the
+  three, and the XDJ's PERFORM pads hold four stems with FULL MIX on BANK.
+  The keys are named as the file names its stems (DRUMS, BASS, SYNTHS,
+  VOX in Traktor's files). The stems are decoded with the deck's own
+  decoder and converter, so they line up with the track. They play within
+  a moment of a load and fill from the top: a whole 4-minute track takes
+  under 1 s at 44.1 kHz and about 2 s at 48 kHz on an M-series Mac. They
+  are refused (the track plays on) unless they add up to the deck's decode
+  with no offset; all 14 test files do. FULL MIX plays the file's master.
+  The file's mastering settings are not applied. BROWSE marks stem files
+  "S" and now lists `.stem.mp4` (`docs/design/stem-files.md`).
+- MENU → STEM SPLIT: 3 STEMS (drums, vocal, harmonics; the default) or
+  4 STEMS (drums, bass, instruments, vocal: HTDemucs's own four). It sets
+  what a split on the device gives, from the next split on. A four-stem
+  split needs one more stem's memory. Stems from a stick, a linked
+  OpenDeck or a stemd server stay three.
 - FOLLOW: `--follow N` (`OPENDECK_FOLLOW`, or a plugin deck's saved
   `follow`) makes the deck a mirror of Link player N. It loads whatever
   that player loads over LINK, never plays, and draws that player's

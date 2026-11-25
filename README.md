@@ -101,6 +101,9 @@ what was tested where, is [docs/FEATURES.md](docs/FEATURES.md).
 - **Stems:**
   - OverCue-prepared stems, from a local stick or a linked player's USB / SD,
     with mute / solo / level per stem. They play about 0.15 s after a load.
+  - Native Instruments stem files (`.stem.m4a` / `.stem.mp4`): their four
+    stems, named as the file names them, local or over LINK.
+  - Three or four stems from a split on the device (MENU → STEM SPLIT).
   - 🧪 Split on the device with HTDemucs when a track has none, from the
     playhead outward (Linux desktop, Raspberry Pi 5, iPad).
   - 🧪 Live stems from another OpenDeck, which splits from this deck's

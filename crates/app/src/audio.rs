@@ -1459,7 +1459,7 @@ fn processor_loop(
         let bank = stems.bank().filter(|b| b.is_for(&current));
         let src_block: &[f32] = if bank.is_some() || mixer.active() {
             let (ranges, _) = block_ranges(samples.len(), proc_pos as usize, want, looping.then_some((ls, le)));
-            if mixer.mix(samples, bank.as_deref(), stems.gains(), &ranges, &mut mix_buf) { &mix_buf } else { src_block }
+            if mixer.mix(samples, bank.as_deref(), &stems.gains(), &ranges, &mut mix_buf) { &mix_buf } else { src_block }
         } else { src_block };
 
         lp.consumed.fetch_add(src_block.len() as u64, Ordering::Relaxed);

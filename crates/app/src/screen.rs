@@ -1401,6 +1401,14 @@ pub(crate) fn text(ui: &Ui, pos: Pos2, a: Align2, s: impl ToString, size: f32, c
     ui.painter().text(pos, a, s, FontId::proportional(size), c);
 }
 
+/// The font size, at most `size`, that fits `s` on one line in `width`
+/// (a stem key named by its file: "INSTRUMENTS", or longer).  Shrinks to
+/// no less than 60 % of `size`; the caller clips anything longer still.
+pub(crate) fn fit_size(ui: &Ui, s: &str, size: f32, width: f32) -> f32 {
+    let w = ui.painter().layout_no_wrap(s.to_string(), FontId::proportional(size), Color32::WHITE).size().x;
+    if w <= width || w <= 0.0 { size } else { (size * width / w).max(size * 0.6) }
+}
+
 // ── Jog-wheel centre display ────────────────────────────────────────────────
 //
 // The CDJ/XDJ jog centre: a "record" of fine radial spokes with a dark notch
@@ -1544,9 +1552,6 @@ pub(crate) fn stem_touch(ui: &Ui, r: Rect, name: &str, gain: f32, horizontal: bo
     None
 }
 
-/// The stems' names, in the deck's order.
-pub(crate) const STEM_NAMES: [&str; 3] = ["DRUMS", "VOCAL", "HARMONICS"];
-
 /// Touch key: slate face, main label, optional "– SUB" line.  `lit` is the
 /// engaged state; the face also brightens while the finger is down.
 fn key(ui: &Ui, r: Rect, name: &str, main: &str, sub: &str, h: f32, lit: Option<Color32>) -> bool {
@@ -1672,11 +1677,13 @@ fn expand_glyph(ui: &Ui, key_rect: Rect, h: f32) {
 
 /// PERFORM in STEMS mode: pads 1–3 are DRUMS / VOCAL / HARMONICS (tap to
 /// mute or bring back, drag up or down to set a level; the fill shows it),
-/// pad 4 is FULL MIX (every stem back to full: the original track).
+/// pad 4 is FULL MIX (every stem back to full: the original track).  A
+/// four-stem track (a stem file, a 4-stem split) has a stem on every pad,
+/// named as its file names them, and FULL MIX on the BANK key.
 fn draw_stem_pad(ui: &Ui, snap: &DeckSnapshot, i: usize, r: Rect, h: f32, out: &mut Vec<Event>) {
     let ready = snap.stems.state.playable();
     let p = ui.painter();
-    if i == 3 {
+    if i >= snap.stems.count() {
         let (clicked, down) = tap(ui, r, "pf-stem-full");
         let changed = ready && snap.stems.changed();
         p.rect_filled(r, 3.0, if down && ready { KEY_HI } else if changed { KEY } else { KEY_LO });
@@ -1694,7 +1701,9 @@ fn draw_stem_pad(ui: &Ui, snap: &DeckSnapshot, i: usize, r: Rect, h: f32, out: &
         p.rect_filled(fill, 3.0, tint(BLUE, 200));
     }
     let c = if !ready { FAINT } else if g > 0.0 { TEXT } else { DIM };
-    text(ui, Pos2::new(r.center().x, r.center().y - h * 0.010), Align2::CENTER_CENTER, STEM_NAMES[i], h * 0.030, c);
+    let name = snap.stems.labels.get(i).map_or("", String::as_str);
+    let size = fit_size(ui, name, h * 0.030, r.width() - h * 0.02);
+    p.with_clip_rect(r).text(Pos2::new(r.center().x, r.center().y - h * 0.010), Align2::CENTER_CENTER, name, FontId::proportional(size), c);
     let sub = match snap.stems.state {
         StemsState::Ready => format!("{:.0}%", g * 100.0),
         StemsState::Loading => "LOADING".into(),
@@ -1733,11 +1742,17 @@ fn draw_perform(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, h: f32, out: &mut Ve
         if clicked { out.push(Event::Ui(UiEvent::PerformMode(mode))); }
     }
     let stems = snap.perform_mode == PM::Stems;
-    // DELETE and BANK act on hot cues; in STEMS mode they rest.
+    // DELETE and BANK act on hot cues; in STEMS mode they rest, except
+    // that BANK is FULL MIX when all four pads are stems.
     if key(ui, pl.delete_call, "pf-delete", "DELETE", "CALL", h, snap.perform_delete.then_some(RED)) && !stems {
         out.push(Event::Ui(UiEvent::PerformDelete));
     }
-    if key(ui, pl.bank, "pf-bank", "BANK", if snap.perform_bank == 0 { "A–D" } else { "E–H" }, h,
+    if stems && snap.stems.count() >= pl.pads.len() {
+        let ready = snap.stems.state.playable();
+        if key(ui, pl.bank, "pf-stem-full", "FULL", "MIX", h, (ready && snap.stems.changed()).then_some(BLUE)) && ready {
+            out.push(Event::Ui(UiEvent::StemsFullMix));
+        }
+    } else if key(ui, pl.bank, "pf-bank", "BANK", if snap.perform_bank == 0 { "A–D" } else { "E–H" }, h,
            (snap.perform_bank == 1).then_some(BLUE)) && !stems {
         out.push(Event::Ui(UiEvent::PerformBank));
     }

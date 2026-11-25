@@ -13,7 +13,7 @@
 //! | `jog=<delta>x<frames>` | one jog delta per frame for that many frames |
 //! | `shiftsync` / `snapgrid` / `gridreset` | the GRID ADJUST actions |
 //! | `screen=browse` (`taglist`, `menu`, `source`, `history`, `perform`, `perform-stems`, `playback`) | open that screen (`perform-stems`: PERFORM with the STEMS pads) |
-//! | `stems=<drums>,<vocal>,<harmonics>` | set the stem levels (0..1) |
+//! | `stems=<drums>,<vocal>,<harmonics>` (or four levels, in a 4-stem bank's order) | set the stem levels (0..1) |
 //! | `source=<label>` | SOURCE: open the source whose label starts with it (`USB: CDJ2`, `USB`) and show BROWSE |
 //! | `open=<row name>` | BROWSE: highlight the row with that name (or the first starting with it) and enter it |
 //! | `select=<n>` | BROWSE: highlight row n |
@@ -55,8 +55,9 @@ pub enum Action {
     Rotary(i32),
     Lamps(String),
     Shot(String),
-    /// Stem levels: drums, vocal, harmonics (0..1).
-    Stems([f32; 3]),
+    /// Stem levels in bank order (0..1): drums, vocal, harmonics, or a
+    /// 4-stem bank's four.
+    Stems(Vec<f32>),
     Quit,
     /// DECK VIEW: flip full deck ↔ screen only (the F key).
     DeckView,
@@ -105,7 +106,7 @@ pub fn parse(src: &str) -> Result<Vec<(f64, Action)>, String> {
             _ if act.starts_with("stems=") => {
                 let g: Vec<f32> = act[6..].split(',').map(|v| v.trim().parse::<f32>()).collect::<Result<_, _>>()
                     .map_err(|_| format!("{entry:?}: want stems=<drums>,<vocal>,<harmonics>"))?;
-                let g: [f32; 3] = g.try_into().map_err(|_| format!("{entry:?}: want three stem levels"))?;
+                if !(3..=4).contains(&g.len()) { return Err(format!("{entry:?}: want three or four stem levels")); }
                 Action::Stems(g)
             }
             _ if act.starts_with("category=") => Action::Category(act[9..].parse().map_err(|_| format!("{entry:?}: bad category"))?),

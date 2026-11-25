@@ -11,7 +11,8 @@
 //! - **Overlap the chunks** by a quarter and crossfade them with Demucs's
 //!   triangular weights, so chunk edges do not click.
 //! - **Fold the four stems** into the deck's three: drums, vocal, and
-//!   harmonics = bass + other (OverCue's split).
+//!   harmonics = bass + other (OverCue's split); or, for a 4-stem bank
+//!   (MENU → STEM SPLIT), keep all four: drums, bass, other, vocals.
 //! - **Convert rates** both ways, so the bank lines up with the deck's
 //!   own decode sample for sample.
 //!
@@ -91,9 +92,10 @@ pub struct Timing {
     pub total_s: f64,
 }
 
-/// Split `track` (interleaved stereo at `deck_sr`) into drums, vocal and
-/// harmonics, written into `bank` (interleaved stereo i16 at `deck_sr`)
-/// as each stretch is finished.
+/// Split `track` (interleaved stereo at `deck_sr`) into the bank's stems,
+/// written into `bank` (interleaved stereo i16 at `deck_sr`) as each
+/// stretch is finished: drums, vocal and harmonics for a three-stem bank,
+/// drums, bass, other and vocals for a four-stem one.
 ///
 /// The split runs in **runs** of consecutive chunks
 /// (`docs/design/stems-from-playhead.md`).  A run starts at the first page
@@ -230,8 +232,13 @@ fn run(track: &[f32], geo: &Geometry, (mean, std): (f32, f32), weight: &[f32], s
     // output converter's start-up fall before `from`, which is all that
     // gets written.
     let k0 = (geo.to_model(from).saturating_sub(seg - stride + RUN_IN) / stride).min(geo.chunks - 1);
-    // Overlap-add window: frames [base, base + acc.len()/6) of the three
-    // stems (interleaved d L, d R, v L, v R, h L, h R) and their weights.
+    // The bank's stems: three (drums, vocal, harmonics) or four (drums,
+    // bass, other, vocals), `w` interleaved values a frame.
+    let ns = bank.count();
+    ensure!(ns == 3 || ns == 4, "a split fills 3 or 4 stems, not {ns}");
+    let w = ns * 2;
+    // Overlap-add window: frames [base, base + acc.len()/w) of the stems
+    // (interleaved: stem 0 L, R, stem 1 L, R, …) and their weights.
     let mut acc: Vec<f32> = Vec::new();
     let mut wsum: Vec<f32> = Vec::new();
     let mut base = k0 * stride;
@@ -240,7 +247,7 @@ fn run(track: &[f32], geo: &Geometry, (mean, std): (f32, f32), weight: &[f32], s
     let b0 = base.div_ceil(geo.mq) * geo.mq;
     let mut skip = b0 - base;
     let mut deck_pos = geo.to_deck(b0);
-    let mut rs = if deck_sr != MODEL_SR { Some(crate::audio::StreamResampler::new(MODEL_SR, deck_sr, 6)?) } else { None };
+    let mut rs = if deck_sr != MODEL_SR { Some(crate::audio::StreamResampler::new(MODEL_SR, deck_sr, w)?) } else { None };
     // The first written page at or after where this run writes: it stops
     // there (another run filled it).
     let stop_at = |pos: usize| -> usize {
@@ -248,24 +255,25 @@ fn run(track: &[f32], geo: &Geometry, (mean, std): (f32, f32), weight: &[f32], s
         (p0..bank.page_count()).find(|&p| bank.page_started(p)).map_or(geo.frames, |p| p * PAGE_FRAMES)
     };
     let stop = stop_at(from);
-    let mut outs: [Vec<i16>; 3] = Default::default();
+    let mut outs: Vec<Vec<i16>> = vec![Vec::new(); ns];
     // Stored at 1/scale (headroom: a stem can be louder than its mix).
     let q = 32768.0 / bank.scale;
-    // The mix's DC goes back on harmonics, so the three stems add up to it.
+    // The mix's DC goes back on stem 2 (harmonics, or other), so the stems
+    // add up to it.
     let mut write = |block: &[f32], deck_pos: &mut usize, stop: usize| {
-        let n = block.len() / 6;
+        let n = block.len() / w;
         let (lo, hi) = ((*deck_pos).max(from), (*deck_pos + n).min(stop));
         if lo < hi {
             for o in &mut outs { o.clear(); }
-            for f in block[(lo - *deck_pos) * 6..(hi - *deck_pos) * 6].chunks_exact(6) {
-                for s in 0..3 {
+            for f in block[(lo - *deck_pos) * w..(hi - *deck_pos) * w].chunks_exact(w) {
+                for (s, o) in outs.iter_mut().enumerate() {
                     for c in 0..2 {
                         let v = f[s * 2 + c] * std + if s == 2 { mean } else { 0.0 };
-                        outs[s].push((v * q).round().clamp(-32768.0, 32767.0) as i16);
+                        o.push((v * q).round().clamp(-32768.0, 32767.0) as i16);
                     }
                 }
             }
-            bank.write(lo * 2, [&outs[0], &outs[1], &outs[2]]);
+            bank.write(lo * 2, &outs);
         }
         *deck_pos += n;
     };
@@ -316,31 +324,37 @@ fn run(track: &[f32], geo: &Geometry, (mean, std): (f32, f32), weight: &[f32], s
         if let Some(f) = job.on_chunk { f(k, geo.chunks, dt); }
 
         let need = off + n - base;
-        if acc.len() < need * 6 { acc.resize(need * 6, 0.0); wsum.resize(need, 0.0); }
+        if acc.len() < need * w { acc.resize(need * w, 0.0); wsum.resize(need, 0.0); }
         let out = &st.output;
+        // The model's planes: drums 0-1, bass 2-3, other 4-5, vocals 6-7.
         let plane = |p: usize, i: usize| out[p * seg + i];
         for i in 0..n {
-            let w = weight[i];
-            let a = (off - base + i) * 6;
+            let wt = weight[i];
+            let a = (off - base + i) * w;
             for c in 0..2 {
-                acc[a + c]     += w * plane(c, i);                                 // drums
-                acc[a + 2 + c] += w * (plane(6 + c, i));                           // vocals
-                acc[a + 4 + c] += w * (plane(2 + c, i) + plane(4 + c, i));          // bass + other
+                if ns == 4 {
+                    // Drums, bass, other, vocals: the model's own four.
+                    for s in 0..4 { acc[a + s * 2 + c] += wt * plane(s * 2 + c, i); }
+                } else {
+                    acc[a + c]     += wt * plane(c, i);                                 // drums
+                    acc[a + 2 + c] += wt * (plane(6 + c, i));                           // vocals
+                    acc[a + 4 + c] += wt * (plane(2 + c, i) + plane(4 + c, i));          // bass + other
+                }
             }
-            wsum[off - base + i] += w;
+            wsum[off - base + i] += wt;
         }
         // Everything before the next chunk's start is final.
         let last = k + 1 >= geo.chunks;
         let done_to = if last { len } else { (k + 1) * stride };
         let ready = done_to - base;
-        let mut block: Vec<f32> = acc.drain(..ready * 6).collect();
-        for (f, w) in block.chunks_exact_mut(6).zip(wsum.drain(..ready)) {
-            f.iter_mut().for_each(|v| *v /= w);
+        let mut block: Vec<f32> = acc.drain(..ready * w).collect();
+        for (f, ws) in block.chunks_exact_mut(w).zip(wsum.drain(..ready)) {
+            f.iter_mut().for_each(|v| *v /= ws);
         }
         base = done_to;
-        let s0 = skip.min(block.len() / 6);
+        let s0 = skip.min(block.len() / w);
         skip -= s0;
-        let block = &block[s0 * 6..];
+        let block = &block[s0 * w..];
         let mut conv = match rs.as_mut() { Some(r) => r.push(block)?, None => block.to_vec() };
         if last { if let Some(r) = rs.as_mut() { conv.extend(r.finish()?); } }
         write(&conv, &mut deck_pos, stop);
@@ -888,6 +902,59 @@ mod tests {
         }
     }
 
+    /// A model with a distinct share for each stem: drums 0.4, bass 0.3,
+    /// other 0.2, vocals 0.1 of the mix (so a stem in the wrong place shows).
+    struct Fake4 { seg: usize }
+    impl Separator for Fake4 {
+        fn segment(&self) -> usize { self.seg }
+        fn run(&mut self, mix: &[f32], out: &mut [f32]) -> Result<()> {
+            let s = self.seg;
+            for c in 0..2 {
+                for i in 0..s {
+                    for (k, f) in [0.4, 0.3, 0.2, 0.1].into_iter().enumerate() { out[(k * 2 + c) * s + i] = f * mix[c * s + i]; }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// MENU → STEM SPLIT 4: the model's own four stems, in its order
+    /// (drums, bass, other, vocals), adding up to the track; and the same
+    /// audio as the 3-stem split, which folds bass and other into harmonics.
+    #[test]
+    fn a_four_stem_split_keeps_the_models_four() {
+        let sr = 48_000;
+        let track = tone(sr as usize * 12, sr);
+        let t = std::sync::Arc::new(track.clone());
+        let split_n = |n: usize| {
+            let bank = crate::stems::StemBank::filling_split_n(&t, n);
+            separate(&track, sr, &mut Fake4 { seg: 10_000 }, &Job::default(), &bank).unwrap();
+            bank.finish(sr);
+            bank
+        };
+        let (three, four) = (split_n(3), split_n(4));
+        assert_eq!(four.count(), 4);
+        assert_eq!(&*four.labels, crate::stems::FOUR);
+        assert!(four.complete());
+        let lv = |b: &crate::stems::StemBank| (0..b.count()).map(|k| b.stem_levels(k)).collect::<Vec<_>>();
+        let (l3, l4) = (lv(&three), lv(&four));
+        let worst = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+        let q = 3.0 * crate::stems::SPLIT_SCALE / 32768.0;   // a few i16 steps
+        assert!(worst(&l4[0], &l3[0]) <= q, "drums");
+        assert!(worst(&l4[3], &l3[1]) <= q, "vocals: the 3-stem split's second");
+        let bass_other: Vec<f32> = l4[1].iter().zip(&l4[2]).map(|(a, b)| a + b).collect();
+        assert!(worst(&bass_other, &l3[2]) <= q, "bass + other = harmonics");
+        // Each stem its share (away from the ends), and the four add up.
+        let mid = track.len() / 2;
+        for i in mid..mid + 2000 {
+            let sum: f32 = (0..4).map(|k| l4[k][i]).sum();
+            assert!((sum - track[i]).abs() < 0.002, "sample {i}: {sum} vs {}", track[i]);
+        }
+        let rms = |v: &[f32]| (v[mid..mid + 48_000].iter().map(|x| x * x).sum::<f32>() / 48_000.0).sqrt();
+        let (d, b, v) = (rms(&l4[0]), rms(&l4[1]), rms(&l4[3]));
+        assert!((b / d - 0.75).abs() < 0.02 && (v / d - 0.25).abs() < 0.02, "bass {b}, vocals {v} against drums {d}");
+    }
+
     fn tone(frames: usize, sr: u32) -> Vec<f32> {
         (0..frames).flat_map(|n| {
             let t = n as f32 / sr as f32;
@@ -977,8 +1044,8 @@ mod tests {
         let mut out = Vec::new();
         let (a, b) = (sr as usize, sr as usize + 8192);   // a block mid-track
         // The first block fades into the stems; the second plays them.
-        mixer.mix(&track, Some(&bank), [1.0, 0.0, 0.0], &[a - 8192..a, 0..0], &mut out);
-        assert!(mixer.mix(&track, Some(&bank), [1.0, 0.0, 0.0], &[a..b, 0..0], &mut out));
+        mixer.mix(&track, Some(&bank), &[1.0, 0.0, 0.0], &[a - 8192..a, 0..0], &mut out);
+        assert!(mixer.mix(&track, Some(&bank), &[1.0, 0.0, 0.0], &[a..b, 0..0], &mut out));
         let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(peak > 1.4, "drums solo peaks at {peak}, want ~1.44 (clipped at 1.0 before)");
         let worst = out.iter().zip(&track[a..b]).map(|(o, x)| (o - 1.6 * x).abs()).fold(0.0f32, f32::max);

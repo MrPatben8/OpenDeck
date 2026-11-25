@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 /// The rows of the MENU screen, in order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Setting { AutoCueLevel, Quantize, TempoRange, OutputGain, Player, Skin, Light, WaveColor, Divisions, DeckView, Stems, PerfLog, About }
+pub enum Setting { AutoCueLevel, Quantize, TempoRange, OutputGain, Player, Skin, Light, WaveColor, Divisions, DeckView, Stems, StemSplit, PerfLog, About }
 
 /// DECK VIEW is a desktop row: the iPad always shows the whole deck and the
 /// phone has its two pages.
@@ -26,6 +26,7 @@ pub const MENU: &[(Setting, &str)] = &[
     (Setting::Divisions,    "WAVEFORM DIVISIONS"),
     (Setting::DeckView,     "DECK VIEW"),
     (Setting::Stems,        "STEMS"),
+    (Setting::StemSplit,    "STEM SPLIT"),
     (Setting::PerfLog,      "PERF LOG"),
     (Setting::About,        "ABOUT"),
 ];
@@ -41,6 +42,7 @@ pub const MENU: &[(Setting, &str)] = &[
     (Setting::WaveColor,    "WAVEFORM COLOR"),
     (Setting::Divisions,    "WAVEFORM DIVISIONS"),
     (Setting::Stems,        "STEMS"),
+    (Setting::StemSplit,    "STEM SPLIT"),
     (Setting::PerfLog,      "PERF LOG"),
     (Setting::About,        "ABOUT"),
 ];
@@ -162,6 +164,12 @@ pub struct Settings {
     /// STEMS panel is opened.  On by default since seed 4 (people install
     /// the app for stems); OFF gives the stock units' look.
     pub stems: bool,
+    /// STEM SPLIT: how many stems a split on the device gives, 3 (drums,
+    /// vocal, harmonics: OverCue's split) or 4 (drums, bass, instruments,
+    /// vocal: the model's own four).  Applies from the next split; a stem
+    /// file brings its own four whatever this says, and stems from a stick,
+    /// a linked OpenDeck or a stemd server stay three.
+    pub stem_split: u8,
     /// Which player-number seeding this file has had (0 = written before
     /// 0.2.1, when every iOS device was seeded to 3).  Lets a later default
     /// re-seed a device once without touching a number the user chose.
@@ -184,7 +192,7 @@ const SEED: u8 = 4;
 impl Default for Settings {
     fn default() -> Self {
         Self { auto_cue_level_db: -48.0, quantize: true, tempo_range: 0.16, player: 0, jog_vinyl: true, perf_log: false, skin: Skin::Cdj3000,
-               full_deck: cfg!(any(target_os = "macos", target_os = "windows")), wave_color: WaveColor::ThreeBand, divisions: Divisions::Phrase, output_gain_db: 0.0, light: false, stems: true, seed: 0, phone: false }
+               full_deck: cfg!(any(target_os = "macos", target_os = "windows")), wave_color: WaveColor::ThreeBand, divisions: Divisions::Phrase, output_gain_db: 0.0, light: false, stems: true, stem_split: 3, seed: 0, phone: false }
     }
 }
 
@@ -277,6 +285,7 @@ impl Settings {
             Setting::WaveColor    => c.wave_color = step(&[WaveColor::Blue, WaveColor::Rgb, WaveColor::ThreeBand], c.wave_color, dir),
             Setting::Divisions    => c.divisions = step(&[Divisions::TimeScale, Divisions::Phrase], c.divisions, dir),
             Setting::Stems        => c.stems = !c.stems,
+            Setting::StemSplit    => c.stem_split = if c.stem_split == 4 { 3 } else { 4 },
             Setting::Light        => c.light = !c.light,
             Setting::PerfLog      => c.perf_log = !c.perf_log,
             // Not a setting: the row opens the ABOUT screen.
@@ -300,6 +309,7 @@ impl Settings {
             Setting::Divisions    => self.divisions.label().into(),
             Setting::DeckView     => if self.full_deck { "FULL DECK   (F)".into() } else { "SCREEN ONLY   (F)".into() },
             Setting::Stems        => if self.stems { "ON".into() } else { "OFF".into() },
+            Setting::StemSplit    => if self.stem_split == 4 { "4 STEMS".into() } else { "3 STEMS".into() },
             Setting::Light        => if self.light { "ON".into() } else { "OFF".into() },
             Setting::About        => format!("{}   ▶", crate::screen::APP_VERSION),
             Setting::PerfLog      => if self.perf_log { "ON   (Documents/opendeck-perf.log)".into() } else { "OFF".into() },
@@ -379,6 +389,24 @@ mod tests {
         was.stems = false;
         was.migrate(1);
         assert!(!was.stems, "migrated once only");
+    }
+
+    /// STEM SPLIT: 3 stems by default, a MENU row right after STEMS that
+    /// flips to 4 and back, saved; a file from before the row reads as 3.
+    #[test]
+    fn stem_split_defaults_to_three_and_toggles_to_four() {
+        let s = Settings::default();
+        assert_eq!((s.stem_split, s.value(Setting::StemSplit).as_str()), (3, "3 STEMS"));
+        let at = |k: Setting| MENU.iter().position(|(m, _)| *m == k).unwrap();
+        assert_eq!(at(Setting::StemSplit), at(Setting::Stems) + 1);
+        assert_eq!(MENU[at(Setting::StemSplit)].1, "STEM SPLIT");
+        let four = s.cycled(Setting::StemSplit, 1);
+        assert_eq!((four.stem_split, four.value(Setting::StemSplit).as_str()), (4, "4 STEMS"));
+        assert_eq!(four.cycled(Setting::StemSplit, -1).stem_split, 3);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&four).unwrap()).unwrap();
+        assert_eq!(back.stem_split, 4, "saved");
+        let old: Settings = serde_json::from_str(r#"{"stems":true}"#).unwrap();
+        assert_eq!(old.stem_split, 3);
     }
 
     #[test]

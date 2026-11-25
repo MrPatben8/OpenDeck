@@ -93,16 +93,31 @@ impl SplitMap {
     }
 }
 
-/// The stem controls' view: state, drums / vocal / harmonics levels, and
-/// which parts of the track have stems.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StemsView { pub state: StemsState, pub gains: [f32; 3], pub split: SplitMap }
+/// The stem controls' view: state, the stems' key labels (3 or 4, in bank
+/// order: drums / vocal / harmonics, or a stem file's or a 4-stem split's
+/// four) and levels, and which parts of the track have stems.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StemsView {
+    pub state: StemsState,
+    pub labels: crate::stems::Labels,
+    /// A level per [`crate::stems::MAX_STEMS`]; the first `labels.len()` count.
+    pub gains: [f32; crate::stems::MAX_STEMS],
+    pub split: SplitMap,
+}
 
-impl Default for StemsView { fn default() -> Self { StemsView { state: StemsState::Off, gains: [1.0; 3], split: SplitMap::FULL } } }
+impl Default for StemsView {
+    fn default() -> Self {
+        StemsView { state: StemsState::Off, labels: crate::stems::default_labels(3), gains: [1.0; crate::stems::MAX_STEMS], split: SplitMap::FULL }
+    }
+}
 
 impl StemsView {
     /// A view in `state` with every stem on and the whole track split.
     pub fn of(state: StemsState) -> Self { StemsView { state, ..Default::default() } }
+    /// How many stem keys (3 or 4).
+    pub fn count(&self) -> usize { self.labels.len() }
+    /// The levels of this track's stems.
+    pub fn levels(&self) -> &[f32] { &self.gains[..self.count().min(self.gains.len())] }
     /// The stems play at fraction `f` of the track (the playhead there hears
     /// them, not the original).
     pub fn split_at(&self, f: f64) -> bool {
@@ -113,9 +128,9 @@ impl StemsView {
         }
     }
     /// Any stem off full: the panel's key shows its "changed" underline.
-    pub fn changed(&self) -> bool { self.gains.iter().any(|g| *g < 1.0) }
+    pub fn changed(&self) -> bool { self.levels().iter().any(|g| *g < 1.0) }
     /// Every stem fully on or fully off (TOGGLE mode can show it).
-    pub fn all_on_or_off(&self) -> bool { self.gains.iter().all(|g| *g <= 0.0 || *g >= 1.0) }
+    pub fn all_on_or_off(&self) -> bool { self.levels().iter().all(|g| *g <= 0.0 || *g >= 1.0) }
 }
 
 pub struct DeckSnapshot<'a> {

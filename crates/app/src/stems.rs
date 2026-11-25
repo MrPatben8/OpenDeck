@@ -1,10 +1,13 @@
 //! Stems in the deck: OverCue-prepared stems played through our own engine.
 //! Design: `docs/design/stems-overcue.md`.
 //!
-//! - **Bank.** A track's three stems (drums, vocal, harmonics), converted
-//!   to the deck rate and shifted onto the deck's own decode, so stem
-//!   index `i` lines up with `samples[i]`.  A bank names the sample buffer
-//!   it was built for, so a LOAD can never play the previous track's stems.
+//! - **Bank.** A track's stems, converted to the deck rate and shifted onto
+//!   the deck's own decode, so stem index `i` lines up with `samples[i]`.
+//!   Three (drums, vocal, harmonics: OverCue's split, stemd, live stems)
+//!   or four (a Native Instruments `.stem.m4a`, `stemfile.rs`, or a 4-stem
+//!   split on the device), each with the label its key shows.  A bank names
+//!   the sample buffer it was built for, so a LOAD can never play the
+//!   previous track's stems.
 //! - **Mix.** The processor builds each source block as
 //!   `(1-m)·original + m·Σ gᵢ·stemᵢ` *before* the stretcher, so stems cost
 //!   no extra stretching.  `m` is 1 while any stem is off full and 0 when
@@ -29,8 +32,26 @@ use std::sync::atomic::{AtomicI16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use opendeck_analysis::waveform::{WaveformBuilder, WaveformColumn};
 
-/// Stem order everywhere in the deck: drums, vocal, harmonics.
+/// Three-stem order everywhere in the deck: drums, vocal, harmonics.
 pub const ROLES: [Role; 3] = Role::STEMS;
+
+/// The most stems a bank holds (a `.stem.m4a`, or a 4-stem split).
+pub const MAX_STEMS: usize = 4;
+
+/// What each stem's key says, in bank order; its length is the stem count.
+pub type Labels = Arc<[String]>;
+
+/// The three-stem keys (OverCue's split, the deck's 3-stem split).
+pub const THREE: [&str; 3] = ["DRUMS", "VOCAL", "HARMONICS"];
+/// The four-stem keys: a 4-stem split (HTDemucs's own drums, bass, other,
+/// vocals) and a stem file without readable names.
+pub const FOUR: [&str; 4] = ["DRUMS", "BASS", "INSTRUMENTS", "VOCAL"];
+
+/// Labels from names.
+pub fn labels(names: &[&str]) -> Labels { names.iter().map(|s| s.to_string()).collect() }
+
+/// The default labels for `n` stems (3 or 4).
+pub fn default_labels(n: usize) -> Labels { if n == 4 { labels(&FOUR) } else { labels(&THREE) } }
 
 /// A track's stems at the deck rate, aligned to its decode.
 ///
@@ -46,8 +67,11 @@ pub const ROLES: [Role; 3] = Role::STEMS;
 /// writes.
 pub struct StemBank {
     track: Weak<Vec<f32>>,
-    /// Interleaved stereo i16, same length as the track's samples.
-    data: [Box<[AtomicI16]>; 3],
+    /// Interleaved stereo i16, same length as the track's samples; one per
+    /// stem (3 or 4).
+    data: Vec<Box<[AtomicI16]>>,
+    /// Each stem's key label, in `data` order.
+    pub labels: Labels,
     /// Samples written in each page.
     pages: Box<[AtomicU32]>,
     /// Samples in ready pages, for the progress readout.
@@ -60,7 +84,7 @@ pub struct StemBank {
     /// Each stem's waveform columns (same analysis as the track's own), for
     /// the enlarged waveform while the mix is changed.  Set once the bank
     /// is complete.
-    pub waves: OnceLock<[Vec<WaveformColumn>; 3]>,
+    pub waves: OnceLock<Vec<Vec<WaveformColumn>>>,
     /// Prepared stems (a stick bank) read page by page, rather than a split
     /// on the device: the controls count as ready while it fills (it fills
     /// in a second or two, from the top).
@@ -85,36 +109,48 @@ pub const PAGE: usize = PAGE_FRAMES * 2;
 fn atomics(v: Vec<i16>) -> Box<[AtomicI16]> { v.into_iter().map(AtomicI16::new).collect() }
 
 impl StemBank {
-    fn with_data(track: &Arc<Vec<f32>>, data: [Box<[AtomicI16]>; 3], offset_frames: isize, prepared: bool) -> StemBank {
+    fn with_data(track: &Arc<Vec<f32>>, data: Vec<Box<[AtomicI16]>>, offset_frames: isize, prepared: bool) -> StemBank {
+        assert!((1..=MAX_STEMS).contains(&data.len()), "{} stems", data.len());
         let n = data[0].len();
         StemBank {
-            track: Arc::downgrade(track), data,
+            track: Arc::downgrade(track), labels: default_labels(data.len()), data,
             pages: (0..n.div_ceil(PAGE)).map(|_| AtomicU32::new(0)).collect(),
             ready: AtomicUsize::new(0), cursor: AtomicUsize::new(0),
             offset_frames, waves: OnceLock::new(), prepared, scale: 1.0,
         }
     }
 
-    /// A complete bank (its waveforms come with [`finish`](Self::finish)).
-    pub fn new(track: &Arc<Vec<f32>>, data: [Vec<i16>; 3], offset_frames: isize) -> StemBank {
+    /// A complete bank of 3 or 4 stems (its waveforms come with
+    /// [`finish`](Self::finish)), labelled with [`default_labels`].
+    pub fn new(track: &Arc<Vec<f32>>, data: impl Into<Vec<Vec<i16>>>, offset_frames: isize) -> StemBank {
+        let data = data.into();
         let n = data.iter().map(Vec::len).min().unwrap_or(0);
-        let b = StemBank::with_data(track, data.map(|mut v| { v.truncate(n); atomics(v) }), offset_frames, true);
+        let b = StemBank::with_data(track, data.into_iter().map(|mut v| { v.truncate(n); atomics(v) }).collect(), offset_frames, true);
         b.mark_ready_from(0);
         b
     }
 
-    /// An empty bank for `track`, to be filled with [`write`](Self::write)
-    /// or [`append`](Self::append).
-    pub fn filling(track: &Arc<Vec<f32>>) -> StemBank {
+    /// An empty three-stem bank for `track`, to be filled with
+    /// [`write`](Self::write) or [`append`](Self::append).
+    pub fn filling(track: &Arc<Vec<f32>>) -> StemBank { StemBank::filling_n(track, 3) }
+
+    /// An empty bank of `stems` stems (3 or 4) for `track`.
+    pub fn filling_n(track: &Arc<Vec<f32>>, stems: usize) -> StemBank {
         let n = track.len();
-        StemBank::with_data(track, std::array::from_fn(|_| (0..n).map(|_| AtomicI16::new(0)).collect()), 0, false)
+        StemBank::with_data(track, (0..stems).map(|_| (0..n).map(|_| AtomicI16::new(0)).collect()).collect(), 0, false)
     }
 
-    /// An empty bank for a split on the device: stored with headroom
-    /// ([`SPLIT_SCALE`]).
-    pub fn filling_split(track: &Arc<Vec<f32>>) -> StemBank {
-        StemBank { scale: SPLIT_SCALE, ..StemBank::filling(track) }
+    /// An empty three-stem bank for a split on the device: stored with
+    /// headroom ([`SPLIT_SCALE`]).
+    pub fn filling_split(track: &Arc<Vec<f32>>) -> StemBank { StemBank::filling_split_n(track, 3) }
+
+    /// [`filling_split`](Self::filling_split) with `stems` stems (3 or 4).
+    pub fn filling_split_n(track: &Arc<Vec<f32>>, stems: usize) -> StemBank {
+        StemBank { scale: SPLIT_SCALE, ..StemBank::filling_n(track, stems) }
     }
+
+    /// How many stems (3 or 4).
+    pub fn count(&self) -> usize { self.data.len() }
 
     /// Stem `s` as levels (the i16s times [`scale`](Self::scale)).
     pub fn stem_levels(&self, s: usize) -> Vec<f32> {
@@ -180,14 +216,17 @@ impl StemBank {
     #[cfg(test)]
     pub fn stem(&self, s: usize) -> Vec<i16> { self.data[s].iter().map(|v| v.load(Ordering::Relaxed)).collect() }
 
-    /// Write all three stems at interleaved sample `at` (same length each,
-    /// the part past the track's end dropped).  Each sample is written
-    /// once; a page is ready when its last sample lands.
-    pub fn write(&self, at: usize, block: [&[i16]; 3]) {
-        let n = block.iter().map(|b| b.len()).min().unwrap_or(0).min(self.len().saturating_sub(at));
+    /// Write every stem at interleaved sample `at` (one slice per stem, in
+    /// bank order, same length each, the part past the track's end
+    /// dropped).  Each sample is written once; a page is ready when its
+    /// last sample lands.
+    pub fn write<S: AsRef<[i16]>>(&self, at: usize, block: impl AsRef<[S]>) {
+        let block = block.as_ref();
+        assert_eq!(block.len(), self.count(), "one slice per stem");
+        let n = block.iter().map(|b| b.as_ref().len()).min().unwrap_or(0).min(self.len().saturating_sub(at));
         if n == 0 { return; }
         for (d, b) in self.data.iter().zip(block) {
-            for (slot, v) in d[at..at + n].iter().zip(b) { slot.store(*v, Ordering::Relaxed); }
+            for (slot, v) in d[at..at + n].iter().zip(b.as_ref()) { slot.store(*v, Ordering::Relaxed); }
         }
         let mut i = at;
         while i < at + n {
@@ -202,10 +241,11 @@ impl StemBank {
 
     /// Write the next stretch after the last one (a writer going from the
     /// start to the end).
-    pub fn append(&self, block: [&[i16]; 3]) {
+    pub fn append<S: AsRef<[i16]>>(&self, block: impl AsRef<[S]>) {
+        let block = block.as_ref();
         let at = self.cursor.load(Ordering::Relaxed);
         self.write(at, block);
-        let n = block.iter().map(|b| b.len()).min().unwrap_or(0);
+        let n = block.iter().map(|b| b.as_ref().len()).min().unwrap_or(0);
         self.cursor.store((at + n).min(self.len()), Ordering::Relaxed);
     }
 
@@ -240,10 +280,11 @@ impl StemBank {
     }
 }
 
-/// UI ↔ processor: the current bank and the three stem levels (0..1).
+/// UI ↔ processor: the current bank and the stem levels (0..1).  There is
+/// a level for each of [`MAX_STEMS`]; a three-stem bank uses the first three.
 pub struct StemControl {
     bank: ArcSwapOption<StemBank>,
-    gains: [AtomicU32; 3],
+    gains: [AtomicU32; MAX_STEMS],
 }
 
 impl Default for StemControl {
@@ -255,19 +296,23 @@ impl Default for StemControl {
 impl StemControl {
     pub fn set_bank(&self, b: Option<Arc<StemBank>>) { self.bank.store(b); }
     pub fn bank(&self) -> Option<Arc<StemBank>> { self.bank.load_full() }
-    pub fn set_gain(&self, i: usize, g: f32) { self.gains[i].store(g.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed); }
-    pub fn gains(&self) -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(self.gains[i].load(Ordering::Relaxed))) }
+    /// Stem `i`'s level; an index past [`MAX_STEMS`] (a key for a stem no
+    /// bank has) is ignored.
+    pub fn set_gain(&self, i: usize, g: f32) {
+        if let Some(a) = self.gains.get(i) { a.store(g.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed); }
+    }
+    pub fn gains(&self) -> [f32; MAX_STEMS] { std::array::from_fn(|i| f32::from_bits(self.gains[i].load(Ordering::Relaxed))) }
     /// Every stem at full: the original plays.
-    pub fn full_mix(&self) { for i in 0..3 { self.set_gain(i, 1.0); } }
+    pub fn full_mix(&self) { for i in 0..MAX_STEMS { self.set_gain(i, 1.0); } }
     /// A new track: no bank, full mix (as OverCue does on every load).
     pub fn reset(&self) { self.set_bank(None); self.full_mix(); }
 }
 
 /// The processor's ramp state: the gains and stem/original blend reached
 /// at the end of the last block.
-pub struct Mixer { g: [f32; 3], m: f32 }
+pub struct Mixer { g: [f32; MAX_STEMS], m: f32 }
 
-impl Default for Mixer { fn default() -> Self { Mixer { g: [1.0; 3], m: 0.0 } } }
+impl Default for Mixer { fn default() -> Self { Mixer { g: [1.0; MAX_STEMS], m: 0.0 } } }
 
 impl Mixer {
     /// Still blending toward or away from the stems.
@@ -277,8 +322,12 @@ impl Mixer {
     /// sample ranges, in play order) into `out`.  Returns false when the
     /// original plays untouched and `out` was not written: no bank, or
     /// every stem at full with the blend already back on the original.
-    pub fn mix(&mut self, x: &[f32], bank: Option<&StemBank>, target: [f32; 3], ranges: &[Range<usize>], out: &mut Vec<f32>) -> bool {
-        let Some(bank) = bank else { self.m = 0.0; self.g = [1.0; 3]; return false };
+    /// `target` holds a level per stem in bank order; a level it lacks is
+    /// full, and levels past the bank's stems are ignored.
+    pub fn mix(&mut self, x: &[f32], bank: Option<&StemBank>, target: &[f32], ranges: &[Range<usize>], out: &mut Vec<f32>) -> bool {
+        let Some(bank) = bank else { self.m = 0.0; self.g = [1.0; MAX_STEMS]; return false };
+        let ns = bank.count();
+        let target: [f32; MAX_STEMS] = std::array::from_fn(|s| if s < ns { target.get(s).copied().unwrap_or(1.0) } else { 1.0 });
         // While a split is still writing the bank: a block whose next block
         // would reach an unwritten page ramps back to the original, so the
         // fade happens over written stems and never steps at the edge of a
@@ -302,10 +351,10 @@ impl Mixer {
                 k += 1;
                 let t = k as f32 / frames.max(1) as f32;
                 let m = m0 + (m_target - m0) * t;
-                let g: [f32; 3] = std::array::from_fn(|s| g0[s] + (target[s] - g0[s]) * t);
+                let g: [f32; MAX_STEMS] = std::array::from_fn(|s| g0[s] + (target[s] - g0[s]) * t);
                 for c in 0..2 {
                     let i = f * 2 + c;
-                    let stems: f32 = if bank.ready_at(i) { (0..3).map(|s| g[s] * bank.sample(s, i) as f32).sum::<f32>() * level } else { x[i] };
+                    let stems: f32 = if bank.ready_at(i) { (0..ns).map(|s| g[s] * bank.sample(s, i) as f32).sum::<f32>() * level } else { x[i] };
                     out.push((1.0 - m) * x[i] + m * stems);
                 }
             }
@@ -320,7 +369,7 @@ impl Mixer {
     pub fn at(&self, x: &[f32], bank: Option<&StemBank>, i: usize) -> f32 {
         match bank {
             Some(b) if self.m > 0.0 && b.ready_at(i) => {
-                let stems: f32 = (0..3).map(|s| self.g[s] * b.sample(s, i) as f32).sum::<f32>() * (b.scale / 32768.0);
+                let stems: f32 = (0..b.count()).map(|s| self.g[s] * b.sample(s, i) as f32).sum::<f32>() * (b.scale / 32768.0);
                 (1.0 - self.m) * x[i] + self.m * stems
             }
             _ => x[i],
@@ -422,7 +471,8 @@ pub enum MarkKey {
 }
 
 /// Which tracks have prepared stems, for the "S" mark in BROWSE lists (as
-/// OverCue marks them on the unit): local files, and tracks on a linked
+/// OverCue marks them on the unit): local files (on a prepared stick, or
+/// stem files, which carry their own), and tracks on a linked
 /// player's USB / SD (looked up over NFS by ID).  The lookups run on a
 /// worker thread: the first ask answers "no" and queues it, and the mark
 /// appears on a later frame once the answer is in.  The list's drawing
@@ -495,7 +545,9 @@ fn spawn_marks_worker() -> (std::sync::mpsc::Sender<MarkKey>, std::sync::mpsc::R
         let mut peers: HashMap<(std::net::Ipv4Addr, &'static str), Option<PeerMarks>> = HashMap::new();
         for key in jobs {
             let v = match &key {
-                MarkKey::File(file) => find_stick(file).is_some_and(|(root, rel)| entry_for(&root, &rel).ok().flatten().is_some()),
+                // A stem file has its own; else the stick's prepared ones.
+                MarkKey::File(file) => crate::stemfile::is_stem_file(file)
+                    || find_stick(file).is_some_and(|(root, rel)| entry_for(&root, &rel).ok().flatten().is_some()),
                 MarkKey::Link { ip, export, id } => {
                     let peer = peers.entry((*ip, *export)).or_insert_with(|| PeerMarks::open(*ip, export)
                         .map_err(|e| log::info!("stems: marks for {ip}{export}: {e:#}")).ok());
@@ -995,7 +1047,7 @@ fn build_paged(media: &mut dyn oc::Media, entry: &oc::Entry, track: &Arc<Vec<f32
 
 /// Each stem's waveform columns, built as the track's own are (one thread
 /// per stem).
-pub fn stem_waves(bank: &StemBank, sr: u32) -> [Vec<WaveformColumn>; 3] {
+pub fn stem_waves(bank: &StemBank, sr: u32) -> Vec<Vec<WaveformColumn>> {
     let k = bank.scale / 32768.0;
     std::thread::scope(|sc| {
         let jobs: Vec<_> = bank.data.iter().map(|d| sc.spawn(move || {
@@ -1008,9 +1060,7 @@ pub fn stem_waves(bank: &StemBank, sr: u32) -> [Vec<WaveformColumn>; 3] {
             }
             b.finish().columns
         })).collect();
-        let mut out: [Vec<WaveformColumn>; 3] = Default::default();
-        for (o, j) in out.iter_mut().zip(jobs) { *o = j.join().unwrap_or_default(); }
-        out
+        jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
     })
 }
 
@@ -1018,12 +1068,13 @@ pub fn stem_waves(bank: &StemBank, sr: u32) -> [Vec<WaveformColumn>; 3] {
 /// `gains`.  Each band is an energy (the analysis stores √(rms·boost) in
 /// 0–255), and the energies of separate stems add, so a band of the mix is
 /// √Σ(gᵢ·eᵢ)², stored back the same way.  One stem at full gives that stem's
-/// columns exactly; every stem off gives silence.
-pub fn mix_columns(waves: &[Vec<WaveformColumn>; 3], gains: [f32; 3], len: usize) -> Vec<WaveformColumn> {
+/// columns exactly; every stem off gives silence.  `gains` holds a level
+/// per stem of `waves` (a missing one counts as full).
+pub fn mix_columns(waves: &[Vec<WaveformColumn>], gains: &[f32], len: usize) -> Vec<WaveformColumn> {
     (0..len).map(|c| std::array::from_fn(|k| {
-        let e2: f32 = (0..3).map(|s| {
-            let v = waves[s].get(c).map_or(0.0, |col| (col[k] as f32 / 255.0).powi(2));
-            (gains[s].clamp(0.0, 1.0) * v).powi(2)
+        let e2: f32 = waves.iter().enumerate().map(|(s, w)| {
+            let v = w.get(c).map_or(0.0, |col| (col[k] as f32 / 255.0).powi(2));
+            (gains.get(s).copied().unwrap_or(1.0).clamp(0.0, 1.0) * v).powi(2)
         }).sum();
         (e2.sqrt().sqrt().clamp(0.0, 1.0) * 255.0).round() as u8
     })).collect()
@@ -1153,8 +1204,8 @@ mod tests {
         let bank = StemBank::new(&t, [vec![100; 200], vec![200; 200], vec![300; 200]], 0);
         let mut m = Mixer::default();
         let mut out = Vec::new();
-        assert!(!m.mix(&x, Some(&bank), [1.0; 3], &[0..200], &mut out));
-        assert!(!m.mix(&x, None, [0.0; 3], &[0..200], &mut out), "no bank: original");
+        assert!(!m.mix(&x, Some(&bank), &[1.0; 3], &[0..200], &mut out));
+        assert!(!m.mix(&x, None, &[0.0; 3], &[0..200], &mut out), "no bank: original");
     }
 
     #[test]
@@ -1167,16 +1218,16 @@ mod tests {
         let mut m = Mixer::default();
         let mut out = Vec::new();
         // Mute drums: ramps from the original (0.5) to vocal+harmonics (0.25) across the block.
-        assert!(m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[0..n], &mut out));
+        assert!(m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[0..n], &mut out));
         assert!((out[0] - 0.5).abs() < 0.001 && (out[n - 1] - 0.25).abs() < 0.001);
         assert!(out.windows(2).all(|w| (w[0] - w[1]).abs() < 0.001), "a ramp, not a step");
         // Steady: stays muted.
-        m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[0..n], &mut out);
+        m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[0..n], &mut out);
         assert!(out.iter().all(|v| (v - 0.25).abs() < 0.001));
         // Back to full: ramps to the original, then the original plays untouched.
-        assert!(m.mix(&x, Some(&bank), [1.0; 3], &[0..n], &mut out));
+        assert!(m.mix(&x, Some(&bank), &[1.0; 3], &[0..n], &mut out));
         assert!((out[n - 1] - 0.5).abs() < 0.001);
-        assert!(!m.mix(&x, Some(&bank), [1.0; 3], &[0..n], &mut out));
+        assert!(!m.mix(&x, Some(&bank), &[1.0; 3], &[0..n], &mut out));
     }
 
     #[test]
@@ -1194,22 +1245,22 @@ mod tests {
         let mut out = Vec::new();
         let h2 = n / 2;
         // Drums muted, well inside the written stretch: the stems play.
-        m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[0..h2], &mut out);
-        m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[0..h2], &mut out);
+        m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[0..h2], &mut out);
+        m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[0..h2], &mut out);
         assert!(out.iter().all(|s| (s - 0.25).abs() < 0.001));
         // The block before the unwritten part ramps back to the original,
         // over written stems: no step.
-        assert!(m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[h2..n], &mut out));
+        assert!(m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[h2..n], &mut out));
         assert!(out.windows(2).all(|w| (w[0] - w[1]).abs() < 0.001), "a ramp, not a step");
         assert!((out[h2 - 1] - 0.5).abs() < 0.001);
         // Past it: the original, untouched.
-        assert!(!m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[n..n + h2], &mut out));
+        assert!(!m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[n..n + h2], &mut out));
         assert_eq!(m.at(&x, Some(&bank), n + 5), 0.5);
         // Once the split is a block ahead, the stems ramp back in there.
         bank.append([&d, &v, &h]);
-        assert!(m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[n..n + h2], &mut out));
+        assert!(m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[n..n + h2], &mut out));
         assert!(out.windows(2).all(|w| (w[0] - w[1]).abs() < 0.001), "a ramp, not a step");
-        m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[n..n + h2], &mut out);
+        m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[n..n + h2], &mut out);
         assert!(out.iter().all(|s| (s - 0.25).abs() < 0.001));
         // Appending past the end is dropped; finish completes the bank.
         bank.append([&d, &v, &h]);
@@ -1252,18 +1303,18 @@ mod tests {
         let mut m = Mixer::default();
         let mut out = Vec::new();
         let blk = PAGE / 2;
-        assert!(!m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[2 * PAGE..2 * PAGE + blk], &mut out), "not ready: the original");
-        m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[4 * PAGE..4 * PAGE + blk], &mut out);
-        m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[4 * PAGE + blk..5 * PAGE], &mut out);
+        assert!(!m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[2 * PAGE..2 * PAGE + blk], &mut out), "not ready: the original");
+        m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[4 * PAGE..4 * PAGE + blk], &mut out);
+        m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[4 * PAGE + blk..5 * PAGE], &mut out);
         assert!(out.iter().all(|s| (s - 0.25).abs() < 0.001), "the stems on ready pages");
-        assert!(m.mix(&x, Some(&bank), [0.0, 1.0, 1.0], &[6 * PAGE - blk..6 * PAGE], &mut out));
+        assert!(m.mix(&x, Some(&bank), &[0.0, 1.0, 1.0], &[6 * PAGE - blk..6 * PAGE], &mut out));
         assert!((out[blk - 1] - 0.5).abs() < 0.001 && out.windows(2).all(|w| (w[0] - w[1]).abs() < 0.001), "ramps out before page 6");
         // The audio thread's shape: the block plus an empty second range
         // (used only when a loop wraps).  Page 0 is not written (a split
         // that started mid-track): the stems still play on pages 4-5.
         let mut m2 = Mixer::default();
-        m2.mix(&x, Some(&bank), [0.0, 0.0, 0.0], &[4 * PAGE..4 * PAGE + blk, 0..0], &mut out);
-        assert!(m2.mix(&x, Some(&bank), [0.0, 0.0, 0.0], &[4 * PAGE + blk..5 * PAGE, 0..0], &mut out), "stems on ready pages");
+        m2.mix(&x, Some(&bank), &[0.0, 0.0, 0.0], &[4 * PAGE..4 * PAGE + blk, 0..0], &mut out);
+        assert!(m2.mix(&x, Some(&bank), &[0.0, 0.0, 0.0], &[4 * PAGE + blk..5 * PAGE, 0..0], &mut out), "stems on ready pages");
         assert!(out.iter().all(|s| s.abs() < 0.001), "every stem muted: silence, not the original");
         // A writer stopped halfway into page 0: forgotten, then written whole.
         let (d, v, h) = stems(PAGE / 2);
@@ -1281,14 +1332,40 @@ mod tests {
         assert!(bank.complete());
     }
 
+    /// Every key of a four-stem track sets its level (the fourth was once
+    /// dropped by a three-stem limit in the deck's event handler); a stem
+    /// past the last is ignored; FULL MIX brings all four back.
+    #[test]
+    fn all_four_stem_levels_can_be_set() {
+        let c = StemControl::default();
+        for s in 0..MAX_STEMS { c.set_gain(s, 0.25 * s as f32); }
+        assert_eq!(c.gains(), [0.0, 0.25, 0.5, 0.75]);
+        c.set_gain(MAX_STEMS, 0.0);
+        c.set_gain(99, 0.0);
+        assert_eq!(c.gains()[3], 0.75, "past the last stem: ignored");
+        c.full_mix();
+        assert_eq!(c.gains(), [1.0; MAX_STEMS]);
+        // The fourth level reaches the mix: VOX alone off.
+        let n = 2000;
+        let x = vec![0.5f32; n];
+        let t = Arc::new(x.clone());
+        let bank = StemBank::new(&t, vec![vec![4096i16; n]; 4], 0);   // four quarters of 0.5
+        c.set_gain(3, 0.0);
+        let mut m = Mixer::default();
+        let mut out = Vec::new();
+        m.mix(&x, Some(&bank), &c.gains(), &[0..n], &mut out);
+        m.mix(&x, Some(&bank), &c.gains(), &[0..n], &mut out);
+        assert!(out.iter().all(|v| (v - 0.375).abs() < 0.001), "three of four quarters: {}", out[0]);
+    }
+
     #[test]
     fn mixer_follows_loop_ranges() {
         let x: Vec<f32> = (0..100).map(|i| i as f32).collect();
         let t = Arc::new(x.clone());
         let bank = StemBank::new(&t, [(0..100).map(|i| i as i16).collect(), vec![0; 100], vec![0; 100]], 0);
-        let mut m = Mixer { g: [1.0, 0.0, 0.0], m: 1.0 };
+        let mut m = Mixer { g: [1.0, 0.0, 0.0, 1.0], m: 1.0 };
         let mut out = Vec::new();
-        m.mix(&x, Some(&bank), [1.0, 0.0, 0.0], &[80..84, 10..12], &mut out);
+        m.mix(&x, Some(&bank), &[1.0, 0.0, 0.0], &[80..84, 10..12], &mut out);
         let got: Vec<f32> = out.iter().map(|v| v * 32768.0).collect();
         assert_eq!(got, vec![80.0, 81.0, 82.0, 83.0, 10.0, 11.0]);
     }
@@ -1297,7 +1374,7 @@ mod tests {
     fn a_bank_only_plays_with_its_own_track() {
         let a = Arc::new(vec![0f32; 4]);
         let b = Arc::new(vec![0f32; 4]);
-        let bank = StemBank::new(&a, Default::default(), 0);
+        let bank = StemBank::new(&a, vec![Vec::<i16>::new(); 3], 0);
         assert!(bank.is_for(&a));
         assert!(!bank.is_for(&b));
     }
@@ -1678,22 +1755,22 @@ mod tests {
     /// louder than either (their energies add) but not double.
     #[test]
     fn stem_waveform_follows_the_mix() {
-        let waves: [Vec<WaveformColumn>; 3] = [
+        let waves: Vec<Vec<WaveformColumn>> = vec![
             vec![[200, 10, 0, 180], [0, 0, 0, 0]],
             vec![[0, 120, 90, 100], [0, 50, 50, 50]],
             vec![[0, 120, 90, 100], [7, 7, 7, 7]],
         ];
-        assert_eq!(mix_columns(&waves, [1.0, 0.0, 0.0], 2), waves[0]);
-        assert_eq!(mix_columns(&waves, [0.0, 1.0, 0.0], 2), waves[1]);
-        assert_eq!(mix_columns(&waves, [0.0; 3], 2), vec![[0u8; 4]; 2]);
-        let both = mix_columns(&waves, [0.0, 1.0, 1.0], 2)[0];
+        assert_eq!(mix_columns(&waves, &[1.0, 0.0, 0.0], 2), waves[0]);
+        assert_eq!(mix_columns(&waves, &[0.0, 1.0, 0.0], 2), waves[1]);
+        assert_eq!(mix_columns(&waves, &[0.0; 3], 2), vec![[0u8; 4]; 2]);
+        let both = mix_columns(&waves, &[0.0, 1.0, 1.0], 2)[0];
         assert!(both[3] > 100 && both[3] < 200, "two equal stems: {both:?}");
         assert_eq!(both[0], 0, "no stem has bass here");
         // Half level: the energy halves, so the stored value drops by √2.
-        let half = mix_columns(&waves, [0.5, 0.0, 0.0], 2)[0];
+        let half = mix_columns(&waves, &[0.5, 0.0, 0.0], 2)[0];
         assert!((half[3] as f32 - 180.0 / 2f32.sqrt()).abs() <= 1.0, "{half:?}");
         // Shorter stems than the track pad with silence.
-        assert_eq!(mix_columns(&waves, [1.0, 0.0, 0.0], 3)[2], [0; 4]);
+        assert_eq!(mix_columns(&waves, &[1.0, 0.0, 0.0], 3)[2], [0; 4]);
     }
 
     /// A bank's stem waveforms come out the same length as the track's own
