@@ -59,6 +59,11 @@ pub fn top_keys() -> bool {
         _ => crate::fullscreen(),
     }
 }
+/// No drawn keys at all (`OPENDECK_CDJ_KEYS=none`): the bare 1280 × 720
+/// screen, as on the unit, for a deck whose keys are physical.
+pub fn no_keys() -> bool {
+    std::env::var("OPENDECK_CDJ_KEYS").as_deref() == Ok("none")
+}
 /// The unit's own LCD.
 pub const SCREEN_ASPECT: Vec2 = Vec2::new(1280.0, 720.0);
 

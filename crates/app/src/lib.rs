@@ -3504,7 +3504,7 @@ impl DeckApp {
                                  ((1090.0 * cdjface::DECK_ASPECT.x / cdjface::DECK_ASPECT.y).round() as u32, 1090u32)
                              }
                              else if self.faceplate { (860u32, 1090u32) }
-                             else if self.settings.skin == settings::Skin::Cdj3000 && cdjface::bare_screen() { (1280u32, 720u32) }
+                             else if self.settings.skin == settings::Skin::Cdj3000 && (cdjface::bare_screen() || cdjface::no_keys()) { (1280u32, 720u32) }
                              else if self.settings.skin == settings::Skin::Cdj3000 && cdjface::top_keys() {
                                  (cdjface::TOP_ASPECT.x as u32, cdjface::TOP_ASPECT.y as u32)
                              }
@@ -3962,7 +3962,7 @@ impl DeckApp {
         // On the unit itself (OPENDECK_SUBUCOM: the real panel is attached)
         // the window is the 1280 x 720 LCD and nothing else.
         let cdj_face = cdj.then(|| {
-            if cdjface::bare_screen() {
+            if cdjface::bare_screen() || cdjface::no_keys() {
                 (fit_contain(cdjface::SCREEN_ASPECT, win), None)
             } else if chrome {
                 let b = if cfg!(any(target_os = "ios", target_os = "android")) { win } else { fit_contain(cdjface::DECK_ASPECT, win) };
