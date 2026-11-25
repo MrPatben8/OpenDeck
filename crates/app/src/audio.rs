@@ -2097,7 +2097,7 @@ impl Processor {
             // loaded for this track or every stem is at full.
             let src_block: &[f32] = if bank.is_some() || mixer.active() {
                 let (ranges, _) = block_ranges(samples.len(), self.proc_pos as usize, want, looping.then_some((ls, le)));
-                if mixer.mix(samples, bank.as_deref(), self.stems.gains(), &ranges, &mut self.mix_buf) { &self.mix_buf } else { src_block }
+                if mixer.mix(samples, bank.as_deref(), &self.stems.gains(), &ranges, &mut self.mix_buf) { &self.mix_buf } else { src_block }
             } else { src_block };
             (src_block, src_end)
         };

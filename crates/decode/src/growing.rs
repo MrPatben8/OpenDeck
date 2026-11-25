@@ -39,6 +39,14 @@ impl GrowFeed {
     }
 }
 
+impl Growing {
+    /// Another reader of the same bytes, from the start, with its own
+    /// position (a stem file's stems are read beside the deck's decode,
+    /// without fetching the file again).  The bytes stay while any reader
+    /// does.
+    pub fn share(&self) -> Growing { Growing { sh: Arc::clone(&self.sh), pos: 0 } }
+}
+
 impl Read for Growing {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() || self.pos >= self.sh.len { return Ok(0); }

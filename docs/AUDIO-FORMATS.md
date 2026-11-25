@@ -16,6 +16,7 @@ The deck's BROWSE lists files ending in `.mp3`, `.m4a`, `.aac`, `.flac`,
 | **ALAC** (Apple Lossless, `.m4a`) | 16 and 24-bit | 32-bit ALAC is untested |
 | **MP3** | — | CBR and VBR |
 | **AAC** (`.m4a`, `.aac`) | — | Not DRM-protected iTunes purchases (`.m4p`) |
+| **Stem files** (`.stem.m4a`, `.stem.mp4`) | — | Native Instruments Stems: plays the master, and its four stems under STEMS (`docs/design/stem-files.md`) |
 | **Ogg Vorbis** | — | |
 
 **Sample rates:** any. 44.1, 48, 88.2, 96, 176.4 and 192 kHz are tested.

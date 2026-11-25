@@ -52,6 +52,7 @@ mod separate;
 mod livestems;
 mod stemdsrv;
 mod stemdclient;
+mod stemfile;
 mod modelfetch;
 mod snapshot;
 mod phrases;
@@ -135,7 +136,9 @@ impl SlipHold {
     fn shadow(&self, now: Instant) -> f64 { self.pos + now.duration_since(self.since).as_secs_f64() * self.per_sec }
 }
 
-fn split_on_device(path: &std::path::Path, track: &Arc<crate::pcm::Pcm>, sr: u32, job: &separate::Job) -> Result<Option<Arc<stems::StemBank>>> {
+/// `stems`: 3 (drums, vocal, harmonics) or 4 (drums, bass, other, vocals:
+/// MENU → STEM SPLIT).
+fn split_on_device(path: &std::path::Path, track: &Arc<crate::pcm::Pcm>, sr: u32, job: &separate::Job, stems: usize) -> Result<Option<Arc<stems::StemBank>>> {
     use separate::model;
     if !model::present() { return Ok(None); }
     // A split this device runs for a linked player gives way to this one.
@@ -148,10 +151,11 @@ fn split_on_device(path: &std::path::Path, track: &Arc<crate::pcm::Pcm>, sr: u32
     let mem = || { let (used, left) = model::memory_mb(); format!("mem {used} MB, {left} MB left") };
     split_trace(&format!("{} {} | {name} | {secs:.0}s track | start | {}", utc_now(), model::device(), mem()));
     // Refuse rather than be killed partway: what the model needs above what
-    // the deck already uses (measured per model; see split_needs_mb).
+    // the deck already uses (measured per model, for a three-stem split;
+    // see split_needs_mb), and a fourth stem's bank for a four-stem one.
     // 0: not known here (no /proc: a browser, a Mac), so not refused.
     let (_, left) = model::memory_mb();
-    let need = model::split_needs_mb();
+    let need = model::split_needs_mb() + (stems.saturating_sub(3) * track.len() * 2) as u64 / (1 << 20);
     if left > 0 && left < need {
         split_trace(&format!("  not enough memory: {left} MB left, needs {need} MB"));
         return Err(separate::NotEnoughMemory { need_mb: need, have_mb: left }.into());
@@ -159,7 +163,7 @@ fn split_on_device(path: &std::path::Path, track: &Arc<crate::pcm::Pcm>, sr: u32
     let res = model::with(|m| {
         split_trace(&format!("  model ready on {} | {}", model::units(), mem()));
         // The deck picks this bank up and plays each stretch as it lands.
-        let bank = Arc::new(stems::StemBank::filling_split(track));
+        let bank = Arc::new(stems::StemBank::filling_split_n(track, stems));
         let _ = job.bank.set(Arc::clone(&bank));
         let t = separate::separate(track, sr, m, job, &bank)?;
         bank.finish(sr);
@@ -890,9 +894,12 @@ struct DeckApp {
     ip_cache: (Option<Instant>, String),
     /// An on-device split in progress (progress, cancel), see `separate.rs`.
     stems_job:         Option<Arc<separate::Job>>,
+    /// The loaded track's bytes when it came over LINK and may be a stem
+    /// file (an MP4): its stems are read from them (`stemfile.rs`).
+    stem_mem:          Option<opendeck_decode::growing::Growing>,
     /// What the enlarged waveform shows now: the stem mix of (bank, gains,
     /// column count), or None for the track's own.
-    stem_wave_key:     Option<(usize, [u32; 3], usize)>,
+    stem_wave_key:     Option<(usize, [u32; stems::MAX_STEMS], usize)>,
     pub loading:       Option<String>,
     /// A track being downloaded before it can load (the online catalogue):
     /// LOADING shows from the press, not only once decoding starts.
@@ -1398,6 +1405,7 @@ impl DeckApp {
             mem_warnings_seen: os::memory_warnings(),
             ip_cache: (None, String::new()),
             stems_job: None,
+            stem_mem: None,
             stem_wave_key: None,
             loading: None,
             fetching: None,
@@ -2315,7 +2323,9 @@ impl DeckApp {
                 }
             },
             Event::Ui(UiEvent::StemGain { stem, gain }) => {
-                if self.settings.stems && stem < 3 { self.audio.stems.set_gain(stem, gain); }
+                // Any of a four-stem track's keys; set_gain ignores a stem
+                // past the last one.
+                if self.settings.stems { self.audio.stems.set_gain(stem, gain); }
             }
             Event::Ui(UiEvent::StemsFullMix) => self.audio.stems.full_mix(),
             Event::Ui(UiEvent::PerformMode(m)) => {
@@ -3033,7 +3043,7 @@ impl DeckApp {
         let grid_cue = analyze.and_then(|p| Self::grid_from_anlz(&p, prep.deck_sr, prep.deck_ch))
             .or_else(|| cached.as_ref().and_then(|a| Self::grid_from_analysis(a, prep.deck_sr, prep.deck_ch)));
         let name = path.display().to_string();
-        prep.stream(name, path, dec, grid_cue, t0, tx, Some(cached))
+        prep.stream(name, path, dec, grid_cue, t0, tx, Some(cached), None)
     }
 
     /// The track on its way in, for the LOADING readout: decoding, or still
@@ -3316,10 +3326,17 @@ impl DeckApp {
     /// The stem controls' state for the snapshot.
     fn stems_view(&self) -> snapshot::StemsView {
         use snapshot::StemsState as S;
+        // The keys: the bank's own stems; before there is one, the ones a
+        // split on this device would give (MENU → STEM SPLIT).
+        let bank = self.audio.stems.bank().filter(|b| b.is_for(&self.audio.current()));
+        let labels = match &bank {
+            Some(b) => b.labels.clone(),
+            None => stems::default_labels(if self.settings.stem_split == 4 { 4 } else { 3 }),
+        };
         let state = if !self.settings.stems { S::Off }
-            else if let Some(b) = self.audio.stems.bank().filter(|b| b.is_for(&self.audio.current())) {
+            else if let Some(b) = &bank {
                 if b.complete() || b.prepared { S::Ready } else {
-                    return snapshot::StemsView { state: S::Splitting(b.percent()), gains: self.audio.stems.gains(), split: b.split_map() };
+                    return snapshot::StemsView { state: S::Splitting(b.percent()), labels, gains: self.audio.stems.gains(), split: b.split_map() };
                 }
             }
             else if self.stems_rx.is_some() { S::Loading }
@@ -3336,7 +3353,7 @@ impl DeckApp {
                 }
             }
             else { S::None };
-        snapshot::StemsView { state, gains: self.audio.stems.gains(), split: snapshot::SplitMap::FULL }
+        snapshot::StemsView { state, labels, gains: self.audio.stems.gains(), split: snapshot::SplitMap::FULL }
     }
 
     /// Let go of anything a finger was holding when the phone page flips.
@@ -3499,9 +3516,18 @@ impl DeckApp {
         // A local file, or a track from a linked player's USB / SD (its
         // stems are read over NFS); a rekordbox laptop's collection has none.
         let link = self.link_stick();
+        // A stem file has its stems in it: a local file, or one fetched
+        // over LINK (read from the bytes already here).
+        let stem_src = match &self.stem_mem {
+            Some(g) => Some(stemfile::Source::Mem(g.share())),
+            None if self.path.is_file() && stemfile::could_be(&self.path) => Some(stemfile::Source::Path(self.path.clone())),
+            None => None,
+        };
         // A track from memory (the browser's: no files) has no prepared stems
         // to find, but a platform model can split it.
-        if !self.path.is_file() && link.is_none() && separate::platform_model().is_none() { return; }
+        if !self.path.is_file() && link.is_none() && stem_src.is_none() && separate::platform_model().is_none() { return; }
+        // MENU → STEM SPLIT: how many stems a split on this device gives.
+        let split_stems = if self.settings.stem_split == 4 { 4 } else { 3 };
         if split {
             // First use: fetch the stem model (iOS) in the background; the
             // split waits for it.
@@ -3516,6 +3542,15 @@ impl DeckApp {
         if split { self.stems_model_held = true; }
         let j = Arc::clone(&job);
         let spawned = self.spawn.run("stems-load", move || {
+            // A stem file: its own stems, refused (the original plays on)
+            // if they don't check out.  Not a stem file after all (an
+            // ordinary m4a): the other sources, as for any track.
+            if let Some(src) = &stem_src {
+                match stemfile::load(src, &track, sr, ch, Some(&j)) {
+                    Ok(None) => {}
+                    got => { let _ = tx.send(got); return; }
+                }
+            }
             let found = match &link {
                 // A player that went away or media without stems: none
                 // prepared; the device can still split the track.
@@ -3540,7 +3575,7 @@ impl DeckApp {
                             Some((_, Err(e))) if j.cancel.load(std::sync::atomic::Ordering::Relaxed) => Err(e),
                             other => {
                                 if let Some((a, Err(e))) = other { log::info!("stems: stemd {a}: {e:#}"); }
-                                split_on_device(&path, &track, sr, &j)
+                                split_on_device(&path, &track, sr, &j, split_stems)
                             }
                         }
                     }
@@ -3589,7 +3624,7 @@ impl DeckApp {
         if want == self.stem_wave_key { return; }
         self.stem_wave_key = want;
         match waves.as_ref().and_then(|b| b.waves.get()) {
-            Some(w) => r.set_detail(Some(&stems::mix_columns(w, gains, n))),
+            Some(w) => r.set_detail(Some(&stems::mix_columns(w, &gains, n))),
             None => r.set_detail(None),
         }
         self.request_redraw();
@@ -3800,6 +3835,7 @@ impl DeckApp {
         let deck_sr = self.audio.sample_rate;
         self.track_tags     = p.tags;
         self.path           = p.path;
+        self.stem_mem       = p.stem_mem;
         self.memory_cues    = p.memory_cues;
         self.hot_cues       = p.hot_cues;
         self.audio.key_shift.store(0, Ordering::Relaxed);
@@ -5074,6 +5110,9 @@ struct Prepared {
     /// Still decoding: the expected length in samples (the rest arrives as
     /// [`Grow`]s).  0 = `samples` is the whole track.
     total: u64,
+    /// A track fetched over LINK that may be a stem file (an MP4): another
+    /// reader of its bytes, for its stems (`stemfile.rs`).
+    stem_mem: Option<opendeck_decode::growing::Growing>,
 }
 
 /// What a loader thread sends: the playable start of the track, longer
@@ -5106,7 +5145,22 @@ impl Prep {
     /// Decode fetched bytes and stream them in (loader thread).
     fn complete(self, f: Fetched, tx: &LoadTx) -> Result<()> {
         let ext = f.path.rsplit('.').next();
-        let mut dec = match f.audio {
+        // An MP4 may be a stem file: keep a reader of its bytes for the
+        // stems job, so they are not fetched twice.
+        let mut stem_mem = None;
+        let audio = match f.audio {
+            AudioSrc::Bytes(b) if stemfile::could_be(std::path::Path::new(&f.path)) => {
+                let (g, feed) = opendeck_decode::growing::growing(b.len() as u64);
+                feed.push(&b);
+                AudioSrc::Stream(g)
+            }
+            a => a,
+        };
+        let mut dec = match audio {
+            AudioSrc::Stream(r) if stemfile::could_be(std::path::Path::new(&f.path)) => {
+                stem_mem = Some(r.share());
+                opendeck_decode::SymphoniaDecoder::open_growing(r, ext)
+            }
             AudioSrc::Bytes(b) => opendeck_decode::SymphoniaDecoder::open_bytes(b, ext),
             AudioSrc::Stream(r) => opendeck_decode::SymphoniaDecoder::open_growing(r, ext),
             #[cfg(test)]
@@ -5130,7 +5184,7 @@ impl Prep {
             FetchedGrid::Anlz(bytes, ext) => DeckApp::grid_from_anlz_bytes(&bytes, ext.as_deref(), self.deck_sr, ch),
             FetchedGrid::Beats(beats, cues) => DeckApp::grid_from_db(&beats, &cues, self.deck_sr, ch),
         };
-        self.stream(f.name, std::path::PathBuf::from(&f.path), dec, grid_cue, f.t0, tx, None)
+        self.stream(f.name, std::path::PathBuf::from(&f.path), dec, grid_cue, f.t0, tx, None, stem_mem)
     }
 
     /// Decode a track as a CDJ plays one: the deck becomes playable once the
@@ -5147,7 +5201,8 @@ impl Prep {
     #[allow(clippy::too_many_arguments)]
     fn stream(&self, name: String, path: std::path::PathBuf, mut dec: opendeck_decode::SymphoniaDecoder,
               grid_cue: Option<AnlzLoad>, t0: Instant, tx: &LoadTx,
-              local: Option<Option<opendeck_mediaserver::Analysis>>) -> Result<()> {
+              local: Option<Option<opendeck_mediaserver::Analysis>>,
+              mut stem_mem: Option<opendeck_decode::growing::Growing>) -> Result<()> {
         use opendeck_types::Decoder;
         let (deck_sr, ch) = (self.deck_sr, self.deck_ch as usize);
         if ch != 2 { bail!("the deck runs {ch} channels; tracks are converted to stereo"); }
@@ -5228,7 +5283,7 @@ impl Prep {
                     name: name.clone(), path: path.clone(), tags: tags.clone(),
                     samples: Arc::new(crate::pcm::Pcm::of(track_id, out.clone())), ch, waveform: if eof { wb.snapshot() } else { partial(&wb) },
                     beat_grid: beat_grid.clone(), cue_pt, memory_cues: memory_cues.clone(), hot_cues, looks: looks.clone(),
-                    phrases: rb_phrases.clone(), rgb: rb_rgb.clone(), grid_src, t0, total,
+                    phrases: rb_phrases.clone(), rgb: rb_rgb.clone(), grid_src, t0, total, stem_mem: stem_mem.take(),
                 };
                 log::info!("load: playable in {} ms ({:.1}s decoded)", t0.elapsed().as_millis(), out.len() as f64 / per_sec);
                 if tx.send(LoadMsg::Ready(p)).is_err() { return Ok(()); }
