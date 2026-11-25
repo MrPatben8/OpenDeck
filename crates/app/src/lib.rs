@@ -4074,7 +4074,7 @@ impl DeckApp {
                                  ((1090.0 * cdjface::DECK_ASPECT.x / cdjface::DECK_ASPECT.y).round() as u32, 1090u32)
                              }
                              else if self.faceplate { (860u32, 1090u32) }
-                             else if self.settings.skin == settings::Skin::Cdj3000 && cdjface::bare_screen() { (1280u32, 720u32) }
+                             else if self.settings.skin == settings::Skin::Cdj3000 && (cdjface::bare_screen() || cdjface::no_keys()) { (1280u32, 720u32) }
                              else if self.settings.skin == settings::Skin::Cdj3000 && cdjface::top_keys() {
                                  (cdjface::TOP_ASPECT.x as u32, cdjface::TOP_ASPECT.y as u32)
                              }
@@ -4586,6 +4586,8 @@ impl DeckApp {
             if cdjface::bare_screen() {
                 // A handheld's taller panel: the screen on top, readouts below.
                 (cdj3000::handheld_split(win).map_or_else(|| fit_contain(cdjface::SCREEN_ASPECT, win), |(s, _)| s), None)
+            } else if cdjface::no_keys() {
+                (fit_contain(cdjface::SCREEN_ASPECT, win), None)
             } else if chrome {
                 let b = if cfg!(any(target_os = "ios", target_os = "android")) { win } else { fit_contain(cdjface::DECK_ASPECT, win) };
                 let (s, f) = cdjface::deck_layout(b);
