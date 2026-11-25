@@ -12,6 +12,9 @@
 #       --screen DSI-1 puts the deck on that display only (the official
 #       7" touch panel), switching the others off at boot; without it cage
 #       spreads the deck over every connected display.
+#       --touch-rotate 180 turns the touch screen's input by 90/180/270
+#       degrees (clockwise) to match a panel rotated in its own on-screen
+#       menu; 0 takes the rotation off again.
 #
 #   deploy/pi/autostart/install.sh --desktop [path/to/opendeck]
 #       Keep the desktop: log it in automatically and start OpenDeck
@@ -29,9 +32,10 @@ cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
 bindir="$HOME/.local/bin"
 user=$(id -un)
 
-mode=kiosk; card=""; bin=""; splash=1; screen=""
+mode=kiosk; card=""; bin=""; splash=1; screen=""; touch_rotate=""
 while [ $# -gt 0 ]; do
     case "$1" in
+        --touch-rotate) touch_rotate="${2:?--touch-rotate needs 0, 90, 180 or 270}"; shift ;;
         --desktop) mode=desktop ;;
         --remove)  mode=remove ;;
         --no-splash) splash=0 ;;
@@ -47,7 +51,9 @@ if [ "$mode" = remove ]; then
     rm -f "$cfg/autostart/opendeck.desktop" "$bindir/opendeck-session"
     if [ -e /etc/systemd/system/opendeck.service ]; then
         sudo systemctl disable opendeck.service 2>/dev/null || true
-        sudo rm -f /etc/systemd/system/opendeck.service /etc/pam.d/opendeck; sudo rm -rf /usr/share/icons/opendeck-blank
+        sudo rm -f /etc/systemd/system/opendeck.service /etc/pam.d/opendeck; sudo rm -rf /usr/share/icons/opendeck-blank /usr/share/opendeck/xcursor
+        sudo rmdir /usr/share/opendeck 2>/dev/null || true
+        sudo rm -f /etc/udev/rules.d/99-opendeck-touch.rules
         sudo systemctl daemon-reload
         for b in /boot/firmware /boot; do
             for f in cmdline.txt config.txt; do
@@ -120,21 +126,49 @@ fi
 
 # Settings the service reads (systemd's KEY=value; any OPENDECK_* works).
 if [ ! -e /etc/default/opendeck ]; then
-    printf '# Read by opendeck.service at every start (KEY=value, no quotes needed).\nOPENDECK_BIN=%s\nOPENDECK_APPLIANCE=1\nXCURSOR_THEME=opendeck-blank\n' "$bin" \
+    printf '# Read by opendeck.service at every start (KEY=value, no quotes needed).\nOPENDECK_BIN=%s\nOPENDECK_APPLIANCE=1\nXCURSOR_THEME=opendeck-blank\nXCURSOR_PATH=/usr/share/opendeck/xcursor\n' "$bin" \
         | sudo tee /etc/default/opendeck >/dev/null
 else
     sudo sed -i "s|^OPENDECK_BIN=.*|OPENDECK_BIN=$bin|" /etc/default/opendeck
     grep -q '^OPENDECK_APPLIANCE=' /etc/default/opendeck || echo OPENDECK_APPLIANCE=1 | sudo tee -a /etc/default/opendeck >/dev/null
     grep -q '^XCURSOR_THEME=' /etc/default/opendeck || echo XCURSOR_THEME=opendeck-blank | sudo tee -a /etc/default/opendeck >/dev/null
+    grep -q '^XCURSOR_PATH=' /etc/default/opendeck || echo XCURSOR_PATH=/usr/share/opendeck/xcursor | sudo tee -a /etc/default/opendeck >/dev/null
 fi
 
-# No pointer: cage draws its own until the mouse first moves over the deck
-# (which may never happen on a touch screen), so give it a transparent
-# cursor theme.  A mouse still works, unseen.
-sudo install -d /usr/share/icons/opendeck-blank/cursors
+# No pointer: cage draws an arrow whenever the seat has any pointer device —
+# and almost every box has one (a keyboard's media keys with a wheel, even
+# the HDMI-CEC remote the kernel registers for the screen) — until the mouse
+# first moves over the deck, which never happens on a touch screen.  cage
+# loads that arrow from the cursor theme named "default" and ignores
+# XCURSOR_THEME, so give the service a cursor search path (XCURSOR_PATH)
+# where "default" is a transparent theme.  A mouse still works, unseen.
+sudo install -d /usr/share/icons/opendeck-blank/cursors /usr/share/opendeck/xcursor
 sudo install -m 644 "$here/blank-cursor/index.theme" /usr/share/icons/opendeck-blank/
 sudo install -m 644 "$here/blank-cursor/default" /usr/share/icons/opendeck-blank/cursors/default
 for c in left_ptr arrow pointer text xterm; do sudo ln -sf default /usr/share/icons/opendeck-blank/cursors/$c; done
+for t in default opendeck-blank; do sudo ln -sfn /usr/share/icons/opendeck-blank /usr/share/opendeck/xcursor/$t; done
+
+# Touch rotation: a panel turned in its own OSD still reports touches in
+# its native orientation.  libinput (under cage) applies a calibration
+# matrix from udev to every touch screen; the matrices are libinput's
+# clockwise rotations.  Applies at the next start of the deck.
+if [ -n "$touch_rotate" ]; then
+    case "$touch_rotate" in
+        0)   matrix="" ;;
+        90)  matrix="0 -1 1 1 0 0" ;;
+        180) matrix="-1 0 1 0 -1 1" ;;
+        270) matrix="0 1 0 -1 0 1" ;;
+        *)   echo "--touch-rotate takes 0, 90, 180 or 270"; exit 1 ;;
+    esac
+    if [ -n "$matrix" ]; then
+        printf '# Written by OpenDeck deploy/pi/autostart/install.sh --touch-rotate %s\nACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", ENV{LIBINPUT_CALIBRATION_MATRIX}="%s"\n' "$touch_rotate" "$matrix" \
+            | sudo tee /etc/udev/rules.d/99-opendeck-touch.rules >/dev/null
+    else
+        sudo rm -f /etc/udev/rules.d/99-opendeck-touch.rules
+    fi
+    sudo udevadm control --reload
+    sudo udevadm trigger --action=change --subsystem-match=input
+fi
 
 # A logind session for the service (cage needs a seat: the screen, the
 # input devices) without anyone logging in; pam_limits so the real-time
@@ -190,6 +224,6 @@ sudo systemctl daemon-reload
 sudo systemctl enable opendeck.service
 # No desktop at boot: it would fight the deck for the screen.
 sudo systemctl set-default multi-user.target
-echo "installed: opendeck.service runs $bin fullscreen at boot ($sound${screen:+, on $screen only})."
+echo "installed: opendeck.service runs $bin fullscreen at boot ($sound${screen:+, on $screen only}${touch_rotate:+, touch rotated $touch_rotate°})."
 echo "settings: /etc/default/opendeck   log: journalctl -u opendeck -f   stop for maintenance: sudo systemctl stop opendeck"
 echo "Q or a crash restarts the deck.  Reboot to try: sudo reboot"

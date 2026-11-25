@@ -9,6 +9,8 @@
 #     aarch64  64-bit Pi OS (Pi 3/4/5, Zero 2 W)        — default
 #     armv6    32-bit Pi OS on a Pi Zero W / Pi 1; needs target/pi-sysroot
 #              from sysroot-from-pi.sh first
+#     x86_64   Debian 13 (trixie) PC / NUC, built from an Apple Silicon Mac;
+#              FEATURES=… overrides the default (renderer-sdl)
 #
 # The repo is bind-mounted, and so is the host's cargo download cache
 # (~/.cargo/registry + git), so nothing is fetched twice and the git
@@ -22,7 +24,9 @@ case "$arch" in
   armv6)   IMG=opendeck-cross-armv6;   DF=Dockerfile.armv6; TARGET=arm-unknown-linux-gnueabihf; STRIP=arm-linux-gnueabihf-strip
            FEATURES=renderer-sdl
            [ -d target/pi-sysroot/usr/lib ] || { echo "no target/pi-sysroot — run deploy/pi/cross/sysroot-from-pi.sh <pi-host> first" >&2; exit 1; } ;;
-  *) echo "unknown arch $arch (aarch64|armv6)" >&2; exit 2 ;;
+  x86_64)  IMG=opendeck-cross-x86_64;  DF=Dockerfile.x86_64; TARGET=x86_64-unknown-linux-gnu; STRIP=x86_64-linux-gnu-strip
+           FEATURES=${FEATURES:-renderer-sdl} ;;
+  *) echo "unknown arch $arch (aarch64|armv6|x86_64)" >&2; exit 2 ;;
 esac
 docker image inspect "$IMG" >/dev/null 2>&1 || docker build -t "$IMG" -f "deploy/pi/cross/$DF" deploy/pi/cross
 mkdir -p ~/.cargo/registry ~/.cargo/git

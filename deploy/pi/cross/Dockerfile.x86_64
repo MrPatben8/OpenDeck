@@ -1,0 +1,27 @@
+# Cross-build OpenDeck for an x86_64 Debian 13 (trixie) box — a NUC or small
+# PC running the deck — from an arm64 Docker host (Apple Silicon), natively
+# on the host's CPU instead of under amd64 emulation.  trixie on both sides,
+# so the binary wants exactly the glibc / ALSA / SDL2 the target ships.
+# Only ALSA, SDL2 and libusb come from the system (as in ./Dockerfile);
+# Rubber Band and Bungee are vendored and compiled by build.rs with the
+# cross g++.
+#
+#   deploy/pi/cross/build.sh x86_64     # → target/x86_64-unknown-linux-gnu/release/opendeck
+FROM rust:1-trixie
+RUN dpkg --add-architecture amd64 \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      g++-x86-64-linux-gnu libasound2-dev:amd64 libsdl2-dev:amd64 libusb-1.0-0-dev:amd64 pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+RUN rustup toolchain install stable --profile minimal --component rustfmt,clippy \
+ && rustup target add --toolchain stable x86_64-unknown-linux-gnu \
+ && chmod -R a+rwX /usr/local/rustup
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+    CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+    CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++ \
+    AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
+    PKG_CONFIG_ALLOW_CROSS=1 \
+    PKG_CONFIG_PATH_x86_64_unknown_linux_gnu=/usr/lib/x86_64-linux-gnu/pkgconfig \
+    CARGO_HOME=/cargo-home \
+    RUSTUP_AUTO_INSTALL=0
+WORKDIR /work
