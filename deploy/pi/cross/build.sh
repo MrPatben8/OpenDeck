@@ -12,6 +12,8 @@
 #     r36      RK3326 handhelds (R36S, R36 Ultra): aarch64 against glibc
 #              2.31 for ArkOS and kin, SDL renderer only (no stems: 1 GB RAM);
 #              output in target/r36/ so it never overwrites the Pi build
+#     x86_64   Debian 13 (trixie) PC / NUC, built from an Apple Silicon Mac;
+#              FEATURES=… overrides the default (renderer-sdl)
 #
 # The repo is bind-mounted, and so is the host's cargo download cache
 # (~/.cargo/registry + git), so nothing is fetched twice and the git
@@ -27,7 +29,9 @@ case "$arch" in
            [ -d target/pi-sysroot/usr/lib ] || { echo "no target/pi-sysroot — run deploy/pi/cross/sysroot-from-pi.sh <pi-host> first" >&2; exit 1; } ;;
   r36)     IMG=opendeck-cross-r36;     DF=Dockerfile.r36;   TARGET=aarch64-unknown-linux-gnu; STRIP=aarch64-linux-gnu-strip
            FEATURES=renderer-sdl; export CARGO_TARGET_DIR_OVERRIDE=/work/target/r36 ;;
-  *) echo "unknown arch $arch (aarch64|armv6|r36)" >&2; exit 2 ;;
+  x86_64)  IMG=opendeck-cross-x86_64;  DF=Dockerfile.x86_64; TARGET=x86_64-unknown-linux-gnu; STRIP=x86_64-linux-gnu-strip
+           FEATURES=${FEATURES:-renderer-sdl} ;;
+  *) echo "unknown arch $arch (aarch64|armv6|r36|x86_64)" >&2; exit 2 ;;
 esac
 docker image inspect "$IMG" >/dev/null 2>&1 || docker build -t "$IMG" -f "deploy/pi/cross/$DF" deploy/pi/cross
 mkdir -p ~/.cargo/registry ~/.cargo/git
