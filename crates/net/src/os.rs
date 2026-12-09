@@ -1,6 +1,6 @@
 //! A native OS's network: if-addrs, socket2, mdns-sd.
 
-use crate::{Found, Iface};
+use crate::{Found, Iface, MdnsEvent};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, UdpSocket};
 
@@ -51,16 +51,19 @@ pub fn set_send_buffer(sock: &UdpSocket, bytes: usize) -> std::io::Result<()> {
     socket2::SockRef::from(sock).set_send_buffer_size(bytes)
 }
 
-pub fn mdns_browse(service: &str, mut found: impl FnMut(Found)) {
+pub fn mdns_watch(service: &str, mut event: impl FnMut(MdnsEvent)) {
     let Ok(d) = mdns_sd::ServiceDaemon::new() else { return };
     let Ok(rx) = d.browse(service) else { return };
     while let Ok(ev) = rx.recv() {
-        if let mdns_sd::ServiceEvent::ServiceResolved(info) = ev {
-            found(Found {
+        match ev {
+            mdns_sd::ServiceEvent::ServiceResolved(info) => event(MdnsEvent::Found(Found {
                 addrs: info.get_addresses().iter().map(|a| a.to_ip_addr()).collect(),
                 port: info.get_port(),
                 fullname: info.get_fullname().to_string(),
-            });
+                host: info.get_hostname().to_string(),
+            })),
+            mdns_sd::ServiceEvent::ServiceRemoved(_, fullname) => event(MdnsEvent::Removed(fullname)),
+            _ => {}
         }
     }
 }

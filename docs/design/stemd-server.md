@@ -144,6 +144,22 @@ Against stemd 0.3.0, 40 s at 48 kHz from 20 s in: four stems at the
 playhead after 2.7 s, all of it after 5.3 s, bass + other matching the
 three-stem harmonics.
 
+**MENU → STEM SERVER** (`stemdclient::Status`).  A thread started with
+the deck (`discover`) checks the current server's health every 10 s, and
+at once when MENU or the page opens or the browse finds or loses a server
+(`refresh`).  It keeps the state (OFF with `OPENDECK_STEMD_CLIENT=0`,
+SEARCHING for the browse's first 4 s, NONE FOUND, READY, UNREACHABLE with
+the connect error, CAN'T SPLIT with the reason: not 44.1 kHz stereo, no
+harmonics and vocals, no sessions), and what the health says: version,
+protocol, model, backend · device · preset, and whether `parts` has bass
+and other apart (four stems).  `load` records the last split: stems
+asked for and given, progress, time to the playhead's stems and to the
+whole track, and the outcome (complete, stopped for the next track, or
+failed and why).  The MENU row shows a one-line summary; the row opens a
+page listing it all, in both skins.  The browse now forgets a server on
+`ServiceRemoved` (its goodbye, or its record lapsing) instead of keeping
+its address for good.
+
 Fill steps are now whole bank pages (`stems::step_frames`, ~4 s): a step
 that began mid-page left that page waiting for the step before it, so the
 stems at a mid-track playhead only counted as ready once the split had

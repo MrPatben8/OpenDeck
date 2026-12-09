@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- MENU → STEM SERVER: the stemd server the deck gets stems from, at a
+  glance in its row (`Bens-MacBook-Pro · READY`, `SEARCHING`, `NONE FOUND`,
+  `UNREACHABLE`, `CAN'T SPLIT`, or `SPLITTING 40%`). The row opens a page
+  with the server's address and how it was found (mDNS or
+  `OPENDECK_STEMD_SERVER`), its stemd version and protocol, its model and
+  what it runs on, whether it gives four stems, when it was last checked,
+  and the last split: stems, time to the playhead's stems and to the whole
+  track, or why it failed. The deck checks the server's health every 10 s,
+  and at once when MENU or the page opens. A server that leaves the
+  network (its mDNS goodbye) is forgotten instead of being kept. The dev
+  script's `screen=stem-server` opens the page.
 - Stem files: a Native Instruments `.stem.m4a` (or `.stem.mp4`) plays its
   own four stems through the existing STEMS controls, with no stick, split
   or server. The CDJ-3000 panel fits four narrower keys in the span of the

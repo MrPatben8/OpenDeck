@@ -1,6 +1,6 @@
 //! No OS network (a browser): no interfaces, and every socket refuses.
 
-use crate::{Found, Iface};
+use crate::{Iface, MdnsEvent};
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, UdpSocket};
 
@@ -18,7 +18,7 @@ pub fn bind_shared_udp_at(_ip: std::net::Ipv4Addr, _port: u16) -> std::io::Resul
 
 pub fn set_send_buffer(_sock: &UdpSocket, _bytes: usize) -> std::io::Result<()> { Ok(()) }
 
-pub fn mdns_browse(_service: &str, _found: impl FnMut(Found)) {}
+pub fn mdns_watch(_service: &str, _event: impl FnMut(MdnsEvent)) {}
 
 pub struct Advert;
 

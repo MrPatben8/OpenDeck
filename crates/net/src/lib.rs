@@ -58,13 +58,30 @@ pub struct Found {
     pub addrs: Vec<IpAddr>,
     pub port: u16,
     pub fullname: String,
+    /// The host it runs on, as it advertises itself ("Bens-MacBook-Pro.local.").
+    pub host: String,
+}
+
+/// What an mDNS browse reports.
+#[derive(Clone, Debug)]
+pub enum MdnsEvent {
+    /// An instance resolved (again, when its record changes).
+    Found(Found),
+    /// The instance with this full name left: its goodbye, or its record
+    /// running out.
+    Removed(String),
 }
 
 /// Browse mDNS for `service` (e.g. `_stemd._tcp.local.`), calling `found`
 /// for each instance resolved.  Blocks for as long as the browse runs:
 /// call it from a thread of its own.  Returns at once where there is no
 /// mDNS.
-pub fn mdns_browse(service: &str, found: impl FnMut(Found)) { imp::mdns_browse(service, found) }
+pub fn mdns_browse(service: &str, mut found: impl FnMut(Found)) {
+    mdns_watch(service, |e| if let MdnsEvent::Found(f) = e { found(f) })
+}
+
+/// [`mdns_browse`] that also reports instances leaving.
+pub fn mdns_watch(service: &str, event: impl FnMut(MdnsEvent)) { imp::mdns_watch(service, event) }
 
 /// Advertise `service` on mDNS as `instance` on `port` with TXT `props`,
 /// for as long as the returned [`Advert`] lives.
