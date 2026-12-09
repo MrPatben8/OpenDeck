@@ -421,7 +421,9 @@ the tempo keys and the fader down the right. On Linux the default is the
 screen with SOURCE / BROWSE / TAG LIST / SEARCH / MENU and BACK / TAG TRACK /
 the rotary either side of it (`--faceplate` for the whole panel). `F` or
 MENU → DECK VIEW switches between the two at any time, and the choice is
-saved. The first window is scaled down to fit a smaller screen.
+saved. `--fixed-screen` (or `OPENDECK_FIXED_SCREEN=1`) holds the deck at
+the CDJ-3000 screen, screen only, and takes SCREEN and DECK VIEW out of
+MENU (`F` does nothing), for a deck built around one screen. The first window is scaled down to fit a smaller screen.
 
 **USB sticks.** Mounted removable media appear as `USB: <label>` rows at the
 top of the browser (re-scanned once a second, so hot-plug works). A rekordbox

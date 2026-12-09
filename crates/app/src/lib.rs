@@ -1233,8 +1233,9 @@ impl DeckApp {
             // VIEW setting, on by default on the Mac and Windows, where
             // nothing else gives the controls; screen-only elsewhere (the Pi
             // appliance's panel).  OPENDECK_FACEPLATE=1/0 (--faceplate /
-            // --screen-only) overrides it for one run; F flips it.
-            faceplate:         std::env::var("OPENDECK_FACEPLATE").map(|v| v == "1").unwrap_or(full_deck),
+            // --screen-only) overrides it for one run; F flips it.  A fixed
+            // screen (--fixed-screen) is always screen only.
+            faceplate:         !settings::fixed_screen() && std::env::var("OPENDECK_FACEPLATE").map(|v| v == "1").unwrap_or(full_deck),
             portrait:          std::env::var("OPENDECK_PORTRAIT").map(|v| v == "1").unwrap_or(false),
             phone:             std::env::var("OPENDECK_PHONE").map(|v| v == "1").unwrap_or(false),
             phone_controls:    std::env::var("OPENDECK_PHONE_PAGE").map(|v| v == "controls").unwrap_or(false),
@@ -1679,7 +1680,7 @@ impl DeckApp {
                     ScreenMode::History => self.history_cursor = nav::step_history_cursor(self.history_cursor, delta, self.history.len()),
                     ScreenMode::Source  => self.source_cursor = nav::step_cursor(self.source_cursor, delta, self.browser.sources().len()),
                     ScreenMode::Menu    => {
-                        let last = settings::MENU.len() as i32 - 1;
+                        let last = settings::menu().len() as i32 - 1;
                         self.menu_cursor = (self.menu_cursor as i32 + delta).clamp(0, last) as usize;
                     }
                     // Outside a list the selector nudges zoom — or, in GRID
@@ -1727,7 +1728,7 @@ impl DeckApp {
                         self.screen_mode = ScreenMode::Browse;
                     }
                     // In MENU the selector's press steps the highlighted setting.
-                    ScreenMode::Menu => self.cycle_setting(settings::MENU[self.menu_cursor].0),
+                    ScreenMode::Menu => if let Some(&(s, _)) = settings::menu().get(self.menu_cursor) { self.cycle_setting(s) },
                     // On a CDJ-3000 the press does nothing on the playback
                     // screen (BROWSE is its own key).
                     ScreenMode::Playback if self.settings.skin == settings::Skin::Cdj3000 => {}
@@ -1750,9 +1751,9 @@ impl DeckApp {
             Event::Ui(UiEvent::CycleSetting(setting)) => self.cycle_setting(setting),
             Event::Ui(UiEvent::TrackSearch { next }) => self.track_search(next),
             Event::Ui(UiEvent::MenuTap(i)) => {
-                if i < settings::MENU.len() {
+                if let Some(&(s, _)) = settings::menu().get(i) {
                     self.menu_cursor = i;
-                    self.cycle_setting(settings::MENU[i].0);
+                    self.cycle_setting(s);
                 }
             }
             Event::Ui(UiEvent::TagTrack) => {
@@ -1936,6 +1937,7 @@ impl DeckApp {
                 log::info!("phone: {} page", if self.phone_controls { "CONTROLS" } else { "SCREEN" });
                 self.release_held_controls();
             }
+            Event::Ui(UiEvent::DeckView) if settings::fixed_screen() => {}
             Event::Ui(UiEvent::DeckView) => {
                 self.settings.cycle(settings::Setting::DeckView, 1);
                 self.apply_deck_view();
@@ -2801,6 +2803,8 @@ impl DeckApp {
     fn cycle_setting(&mut self, s: settings::Setting) {
         // ABOUT is a screen, not a value: the row opens it, BACK closes it.
         if s == settings::Setting::About { self.about = true; log::info!("screen → ABOUT"); return; }
+        // Held by --fixed-screen (the rows are not even shown).
+        if settings::fixed_screen() && matches!(s, settings::Setting::Skin | settings::Setting::DeckView) { return; }
         let old_range = self.settings.tempo_range;
         self.settings.cycle(s, 1);
         if s == settings::Setting::TempoRange {
@@ -5247,6 +5251,7 @@ pub fn desktop_main() -> Result<()> {
             "--screen-only" => std::env::set_var("OPENDECK_FACEPLATE", "0"),
             "--portrait"  => std::env::set_var("OPENDECK_PORTRAIT", "1"),  // iPad 13" portrait chrome
             "--hide-local" => std::env::set_var("OPENDECK_HIDE_LOCAL", "1"),
+            "--fixed-screen" => std::env::set_var("OPENDECK_FIXED_SCREEN", "1"),
             _ => path = Some(a.into()),
         }
     }
@@ -5342,6 +5347,12 @@ fn build(cfg: Config) -> Result<DeckApp> {
     // Dev / screenshots: OPENDECK_SKIN picks the skin for this run without
     // changing the saved choice (a MENU change still saves everything).
     if let Some(skin) = settings::Skin::from_env() { settings.skin = skin; }
+    // OPENDECK_FIXED_SCREEN=1 (--fixed-screen): CDJ-3000, screen only, and
+    // neither offered in MENU.  Wins over OPENDECK_SKIN and --faceplate.
+    if std::env::var("OPENDECK_FIXED_SCREEN").map(|v| v == "1").unwrap_or(false) {
+        settings::set_fixed_screen(true);
+        settings.fix_screen();
+    }
     // OPENDECK_LIGHT=1 / 0: LIGHT MODE for this run, likewise.
     if let Ok(v) = std::env::var("OPENDECK_LIGHT") { settings.light = v == "1" || v.eq_ignore_ascii_case("on"); }
     // 0 = PLAYER No. AUTO: claim a free number on the network, 4 first,

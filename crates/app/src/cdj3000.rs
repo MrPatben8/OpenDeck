@@ -17,7 +17,7 @@
 use crate::browser::Browser;
 use crate::input::{ControlEvent, Event, Screen as TopScreen, UiEvent};
 use crate::screen::ScreenView;
-use crate::settings::{Setting, MENU};
+use crate::settings::Setting;
 use crate::taglist::TagList;
 use crate::screen::{bars_to_next, cover, fit_size, needle_touch, stem_touch, tap, wave_touch};
 use crate::settings::Settings;
@@ -2665,7 +2665,8 @@ fn draw_tag_list(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, tags: &TagList, u: 
 /// rotary moves the highlight; its press (or a tap on the row) steps the value.
 fn draw_utility(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, settings: &Settings, cursor: usize, u: f32, out: &mut Vec<Event>) {
     let sc = lay.screen;
-    let rows: Vec<Row> = MENU.iter().map(|(s, name)| Row {
+    let menu = crate::settings::menu();
+    let rows: Vec<Row> = menu.iter().map(|(s, name)| Row {
         icon: RowIcon::None, text: name, tagged: false, played: false, stems: false,
         value: Some(match s { Setting::Stems => snap.stems.state.menu_value().unwrap_or_else(|| settings.value(*s)), _ => settings.value(*s) }),
     }).collect();
@@ -2674,7 +2675,7 @@ fn draw_utility(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, settings: &Settings,
     ui.painter().rect_filled(Rect::from_min_max(Pos2::new(sc.min.x, pane.min.y), Pos2::new(pane.min.x, pane.max.y)), 0.0, COLUMN);
     draw_list(ui, pane, "SETTINGS", &rows, cursor, "", u, None);
     // A tap on a row steps that setting, as on the XDJ's MENU.
-    for (i, _) in MENU.iter().enumerate() {
+    for (i, _) in menu.iter().enumerate() {
         let rr = Rect::from_min_size(Pos2::new(pane.min.x, pane.min.y + 60.0 * u + ROW_H * u * i as f32), Vec2::new(pane.width(), ROW_H * u));
         if tap(ui, rr, &format!("cdj-util-{i}")).0 { out.push(Event::Ui(UiEvent::MenuTap(i))); }
     }

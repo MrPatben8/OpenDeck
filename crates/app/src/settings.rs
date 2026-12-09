@@ -47,6 +47,22 @@ pub const MENU: &[(Setting, &str)] = &[
     (Setting::About,        "ABOUT"),
 ];
 
+/// `--fixed-screen` / OPENDECK_FIXED_SCREEN=1: the deck is built for one
+/// look (the hardware deck), so SCREEN and DECK VIEW are not offered and are
+/// held at CDJ-3000, screen only.  Set once at startup.
+static FIXED_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_fixed_screen(on: bool) { FIXED_SCREEN.store(on, std::sync::atomic::Ordering::Relaxed); }
+pub fn fixed_screen() -> bool { FIXED_SCREEN.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// The MENU rows this deck shows: `MENU`, less SCREEN and DECK VIEW on a
+/// fixed screen.  Index into this, not `MENU`.
+pub fn menu() -> Vec<(Setting, &'static str)> { menu_for(fixed_screen()) }
+
+fn menu_for(fixed: bool) -> Vec<(Setting, &'static str)> {
+    MENU.iter().copied().filter(|(s, _)| !(fixed && matches!(s, Setting::Skin | Setting::DeckView))).collect()
+}
+
 /// Which unit's screens the deck shows (an OpenDeck setting, not the
 /// unit's). Both skins drive the same deck.
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, Default)]
@@ -265,6 +281,13 @@ impl Settings {
         self.save();
     }
 
+    /// A fixed screen's look: CDJ-3000, screen only (see `set_fixed_screen`).
+    /// For this run; saved only along with a later MENU change.
+    pub fn fix_screen(&mut self) {
+        self.skin = Skin::Cdj3000;
+        self.full_deck = false;
+    }
+
     /// `cycle` as a pure function: the settings with `s` stepped by `dir`.
     pub fn cycled(&self, s: Setting, dir: i32) -> Settings {
         fn step<T: PartialEq + Copy>(choices: &[T], cur: T, dir: i32) -> T {
@@ -325,6 +348,22 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--fixed-screen`: no SCREEN or DECK VIEW row, everything else in
+    /// order with ABOUT last; the look is CDJ-3000, screen only.
+    #[test]
+    fn a_fixed_screen_hides_screen_and_deck_view() {
+        assert_eq!(menu_for(false), MENU.to_vec(), "unfixed: the whole MENU");
+        let fixed = menu_for(true);
+        assert!(fixed.iter().all(|(s, _)| !matches!(s, Setting::Skin | Setting::DeckView)));
+        let rest: Vec<_> = MENU.iter().copied().filter(|(s, _)| !matches!(s, Setting::Skin | Setting::DeckView)).collect();
+        assert_eq!(fixed, rest);
+        assert_eq!(fixed.last(), Some(&(Setting::About, "ABOUT")));
+
+        let mut s = Settings { skin: Skin::Xdj1000Mk2, full_deck: true, ..Settings::default() };
+        s.fix_screen();
+        assert_eq!((s.value(Setting::Skin).as_str(), s.full_deck), ("CDJ-3000", false));
+    }
 
     /// OUTPUT GAIN: 0 dB by default, steps down to −30 dB and wraps, never
     /// a boost, saved.

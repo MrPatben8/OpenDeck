@@ -17,7 +17,7 @@
 use crate::input::{ControlEvent, Event, Screen as TopScreen, Source, UiEvent};
 use crate::browser::Browser;
 use crate::taglist::TagList;
-use crate::settings::{Settings, MENU};
+use crate::settings::Settings;
 use crate::snapshot::{DeckSnapshot, StemsState};
 use crate::chrome::{ChromeCache, Lamp, RoundKind, Sprite};
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
@@ -1264,8 +1264,9 @@ fn draw_menu(ui: &Ui, settings: &Settings, stems: StemsState, cursor: usize, lay
 
     let pad   = h * 0.025;
     // Rows shrink to fit the band (the phone's is short).
-    let row_h = (h * 0.062).min((body.height() - 2.0 * pad) / MENU.len() as f32);
-    for (i, (setting, label)) in MENU.iter().enumerate() {
+    let menu  = crate::settings::menu();
+    let row_h = (h * 0.062).min((body.height() - 2.0 * pad) / menu.len() as f32);
+    for (i, (setting, label)) in menu.iter().enumerate() {
         let y0  = body.min.y + pad + i as f32 * row_h;
         let row = Rect::from_min_max(Pos2::new(body.min.x + pad, y0), Pos2::new(body.max.x - pad, y0 + row_h - h * 0.006));
         let (clicked, down) = tap(ui, row, &format!("menu-{i}"));

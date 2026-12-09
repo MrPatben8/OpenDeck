@@ -48,6 +48,9 @@ What it sets up:
   boot. `--screen DSI-1` keeps it on that one (the official 7" panel) by
   switching the others off on the kernel command line; leave it out if the
   others are only plugged in now and then.
+- **One look:** `OPENDECK_FIXED_SCREEN=1` (or `--fixed-screen`) keeps the
+  deck on the CDJ-3000 screen, screen only, and drops SCREEN and DECK VIEW
+  from MENU, so they can't be changed from the panel.
 - **Music on the deck:** `~/Music` of the user it runs as is the deck's
   own library (SOURCE's folder row, and what other players can load from it
   over LINK); `OPENDECK_MUSIC=/path` in the settings picks another folder.
