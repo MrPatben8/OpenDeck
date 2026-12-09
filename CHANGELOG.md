@@ -24,6 +24,22 @@ All notable changes to this project will be documented in this file.
   split needs one more stem's memory. Stems from a stick, a linked
   OpenDeck or a stemd server stay three.
 
+### Fixed
+- stemd client: stems from stemd 0.3.0 and later. That version moved
+  sessions to protocol 2 (`/v2/sessions`) and answers `/v1/sessions` with
+  `410`, so the deck never got stems from it. The client now speaks
+  protocol 2 when the server's `/v2/health` answers, and protocol 1
+  otherwise (stemd 0.2.0, another OpenDeck).
+- stemd client: a track stemd had split before (loaded again) never got
+  its stems. stemd serves it from storage, with nothing listed as ready,
+  and the client waited 60 s for ready ranges and gave up. Stored stems
+  now count as ready.
+- stemd client: the first split after startup went on without the server.
+  The mDNS search only began with that split, and the deck tries a
+  track's split once, so it had given up by the time the server was
+  found a second later. The search now starts with the deck, and a split
+  waits up to 4 s from its start for a server.
+
 ## [0.3.44] — 2026-12-09
 
 ### Fixed

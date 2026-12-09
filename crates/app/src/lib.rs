@@ -140,7 +140,7 @@ impl SlipHold {
 /// MENU → STEM SPLIT).
 fn split_on_device(path: &std::path::Path, track: &Arc<crate::pcm::Pcm>, sr: u32, job: &separate::Job, stems: usize) -> Result<Option<Arc<stems::StemBank>>> {
     use separate::model;
-    if !model::present() { return Ok(None); }
+    if !model::present() { log::info!("stems: no model on this device to split with"); return Ok(None); }
     // A split this device runs for a linked player gives way to this one.
     struct Local;
     impl Drop for Local { fn drop(&mut self) { livestems::LOCAL_SPLIT.store(false, std::sync::atomic::Ordering::Relaxed); } }
@@ -6741,6 +6741,9 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
     // A stemd-compatible stem server for CDJ-3000s running cdj3k-mods (and
     // any stemd client), when this device splits for others (stemdsrv).
     let _stemd = stemdsrv::start();
+    // Look for a stemd server to get stems from (stemdclient), so one is
+    // known by the time a track's STEMS open.
+    stemdclient::discover();
     // Self-measured CPU use, every 10 s: the log, and on iOS a file the Files
     // app can show (no profiler reaches an App Store build).  INFO shows it.
     cpumeter::set_file_log(settings.perf_log);

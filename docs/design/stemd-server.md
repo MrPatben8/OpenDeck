@@ -101,6 +101,38 @@ playhead as ranges become ready: harmonics and vocals over the wire, drums
 somewhere not split moves the window.  It speaks plain stemd, so it also
 works against stemd itself (e.g. with CUDA on the RTX 4070 desktop).
 
+**Protocol 2** (2026-12-09).  stemd 0.3.0 moved sessions to `/v2`; its
+`/v1` keeps only health and whole-track jobs, and `/v1/sessions` answers
+`410 protocol_1`, so the client never got a session and the deck fell
+back to its own split (none on a deck with no model).  The client now asks
+`/v2/health` first and speaks protocol 2 when it answers, else protocol 1
+(stemd 0.2.0 and OpenDeck's own server, which still serves `/v1` only).
+What changed in the client: the session paths; the window, which in
+protocol 2 is a list of regions, each with a priority, that ask for
+nothing outside them (sent as `application/json`, which stemd 0.3.0
+requires): 30 s ahead and 2 s behind the needle at priority 0, the rest
+after it at 10, the rest before it at 20, so the whole track is split;
+a closed session (`state: closed` with an `error`) ends like a failed one;
+and a server whose health has no `session` block (its model can't split
+segment by segment) is skipped.  Against stemd 0.3.0 on an M-series Mac
+(MLX, htdemucs_ft): a 48 kHz deck 20 s into 40 s of audio had stems at
+its playhead after 1.95 s and the whole track after 3.8 s
+(`real_stemd_server_session`, `OPENDECK_TEST_STEMD_SERVER=host:port`).
+
+Two more found on the deck PC the same day.  **Stored tracks:** stemd keeps
+a track it has split; a session on it again is `complete` at once with
+`ready: []` and each stem `stored: whole` (or `pieces`), and range reads
+are served from storage.  The client counted only `ready`, so a track
+loaded a second time waited out `START_WAIT` and got no stems; it now
+counts stored stretches both stems have as ready (the same 40 s track
+again: stems at the playhead in 0.44 s, all of it in 1.0 s).
+**Discovery:** the mDNS browse began at the first `server()` call, which
+is the first split, so that split saw no server (stemd resolved about 1 s
+later) and, tried once per track, fell back to the device (no model on
+the PC: nothing).  `stemdclient::discover()` now starts the browse with
+the deck, and `server()` waits up to `FIND_WAIT` (4 s) from the browse's
+start for one.
+
 Fill steps are now whole bank pages (`stems::step_frames`, ~4 s): a step
 that began mid-page left that page waiting for the step before it, so the
 stems at a mid-track playhead only counted as ready once the split had
