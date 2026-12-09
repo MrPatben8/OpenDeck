@@ -133,6 +133,17 @@ the PC: nothing).  `stemdclient::discover()` now starts the browse with
 the deck, and `server()` waits up to `FIND_WAIT` (4 s) from the browse's
 start for one.
 
+**Four stems** (MENU → STEM SPLIT 4).  The client asks for the
+deck's setting: four stems as `parts=bass,other,vocals` (drums derived, as
+for three: the mix minus the others, so the four sum to the track
+exactly), into a four-stem bank in the device split's order (drums,
+bass, INSTRUMENTS = other, vocal).  Only when the server's health lists
+`bass` and `other` among its `parts` (stemd does; OpenDeck's own server
+folds them into harmonics, so a deck set to four gets three from it).
+Against stemd 0.3.0, 40 s at 48 kHz from 20 s in: four stems at the
+playhead after 2.7 s, all of it after 5.3 s, bass + other matching the
+three-stem harmonics.
+
 Fill steps are now whole bank pages (`stems::step_frames`, ~4 s): a step
 that began mid-page left that page waiting for the step before it, so the
 stems at a mid-track playhead only counted as ready once the split had

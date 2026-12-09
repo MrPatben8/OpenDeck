@@ -21,8 +21,10 @@ All notable changes to this project will be documented in this file.
 - MENU → STEM SPLIT: 3 STEMS (drums, vocal, harmonics; the default) or
   4 STEMS (drums, bass, instruments, vocal: HTDemucs's own four). It sets
   what a split on the device gives, from the next split on. A four-stem
-  split needs one more stem's memory. Stems from a stick, a linked
-  OpenDeck or a stemd server stay three.
+  split needs one more stem's memory. Stems from a stemd server follow it
+  too: four when the server gives bass and other apart (stemd does), else
+  three. Stems from a stick, a linked OpenDeck, or OpenDeck's own stemd
+  server stay three.
 - FOLLOW: `--follow N` (`OPENDECK_FOLLOW`, or a plugin deck's saved
   `follow`) makes the deck a mirror of Link player N. It loads whatever
   that player loads over LINK, never plays, and draws that player's

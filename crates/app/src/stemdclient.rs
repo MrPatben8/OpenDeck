@@ -167,8 +167,10 @@ impl SpanSource for Fetched {
 /// Stems for `track` (interleaved stereo at `deck_sr`) from the server at
 /// `addr`.  The bank goes on `job` as soon as it has stems in it; returns
 /// once it is complete.  `Ok(None)`: the server can't (incompatible, no
-/// sessions, never started).
-pub fn load(addr: SocketAddr, track: &Arc<Vec<f32>>, deck_sr: u32, job: &Job) -> Result<Option<Arc<StemBank>>> {
+/// sessions, never started).  `stems`: 3 (drums, vocal, harmonics) or 4
+/// (drums, bass, instruments, vocal; MENU → STEM SPLIT); three when the
+/// server can't give bass and other apart.
+pub fn load(addr: SocketAddr, track: &Arc<Vec<f32>>, deck_sr: u32, stems: usize, job: &Job) -> Result<Option<Arc<StemBank>>> {
     let t0 = Instant::now();
     let Some((proto, hj, text)) = health(addr)? else {
         log::info!("stemd: {addr} has no health");
@@ -182,23 +184,38 @@ pub fn load(addr: SocketAddr, track: &Arc<Vec<f32>>, deck_sr: u32, job: &Job) ->
         log::info!("stemd: {addr} has no sessions (its model can't split segment by segment)");
         return Ok(None);
     }
+    let offers = |p: &str| hj["parts"].as_array().is_some_and(|a| a.iter().any(|x| x == p));
+    let wire: &[&str] = if stems == 4 && offers("bass") && offers("other") { &FOUR_WIRE } else {
+        if stems == 4 { log::info!("stemd: {addr} has no bass and other apart: three stems"); }
+        &THREE_WIRE
+    };
     let cancelled = || job.cancel.load(Ordering::Relaxed);
     let mix = Arc::new(crate::audio::resample_interleaved(track, 2, deck_sr, RATE)?);
     let frames = mix.len() / 2;
     ensure!(frames > 0, "empty track");
     let base = proto.sessions();
-    let open = http(addr, "POST", &format!("{base}?frames={frames}&sample_rate={RATE}&channels=2&format=f32le&output_format=pcm32"), b"")?;
+    // Three stems: the server's default parts (harmonics, vocals), which
+    // every stemd and OpenDeck serves.  Four: asked for by name.
+    let parts = if wire.len() == 3 { format!("&parts={}", wire.join(",")) } else { String::new() };
+    let open = http(addr, "POST", &format!("{base}?frames={frames}&sample_rate={RATE}&channels=2&format=f32le&output_format=pcm32{parts}"), b"")?;
     if open.status != 201 && open.status != 200 {
         log::info!("stemd: {addr} has no sessions ({}): {}", open.status, String::from_utf8_lossy(&open.body));
         return Ok(None);
     }
     let id = open.json()?["id"].as_str().context("no session id")?.to_string();
-    log::info!("stemd: {addr} session {id} open (protocol {})", proto as u8);
-    let res = run_session(addr, proto, &id, &mix, track, deck_sr, job, t0);
+    log::info!("stemd: {addr} session {id} open (protocol {}, {} stems)", proto as u8, wire.len() + 1);
+    let res = run_session(addr, proto, &id, wire, &mix, track, deck_sr, job, t0);
     let _ = http(addr, "DELETE", &format!("{base}/{id}"), b"");
     if cancelled() { bail!("cancelled"); }
     res
 }
+
+/// The parts fetched, in the bank's order after drums (which the deck
+/// rebuilds as the mix minus them, so the stems sum to the track exactly):
+/// three stems are drums, vocal, harmonics (bass + other); four are drums,
+/// bass, other (INSTRUMENTS), vocal, as a split on the device gives them.
+const THREE_WIRE: [&str; 2] = ["vocals", "harmonics"];
+const FOUR_WIRE: [&str; 3] = ["bass", "other", "vocals"];
 
 /// stemd's protocol: 1 (`/v1`, stemd 0.2.0 and earlier, and OpenDeck's own
 /// server) or 2 (`/v2`, stemd 0.3.0 on, where `/v1` keeps only health and
@@ -243,13 +260,13 @@ fn spans(v: &Value) -> Vec<(usize, usize)> {
     v.as_array().map(|a| a.iter().filter_map(|r| Some((r[0].as_u64()? as usize, r[1].as_u64()? as usize))).collect()).unwrap_or_default()
 }
 
-/// Where in the track (source frames, half-open) both stems the client
-/// reads can be read: `ready` (split in memory), and in protocol 2 what
+/// Where in the track (source frames, half-open) every stem in `wire`
+/// can be read: `ready` (split in memory), and in protocol 2 what
 /// the server has stored for the track.  A track stemd split before (the
 /// same track loaded again) is stored and never `ready`: its session is
 /// `complete` with `ready: []` and each stem `stored: whole`, or in
 /// `pieces` (spans of piece indexes; piece k is `k × stride_frames` on).
-fn available(v: &Value, frames: usize) -> Vec<(usize, usize)> {
+fn available(v: &Value, frames: usize, wire: &[&str]) -> Vec<(usize, usize)> {
     let mut out = spans(&v["ready"]);
     let stride = v["grid"]["stride_frames"].as_u64().unwrap_or(0) as usize;
     let stored = |name: &str| -> Vec<(usize, usize)> {
@@ -261,18 +278,20 @@ fn available(v: &Value, frames: usize) -> Vec<(usize, usize)> {
             _ => Vec::new(),
         }
     };
-    let (h, vo) = (stored("harmonics"), stored("vocals"));
-    for &(a0, a1) in &h {
-        for &(b0, b1) in &vo {
+    let both = |xs: &[(usize, usize)], ys: &[(usize, usize)]| -> Vec<(usize, usize)> {
+        xs.iter().flat_map(|&(a0, a1)| ys.iter().filter_map(move |&(b0, b1)| {
             let (x, y) = (a0.max(b0), a1.min(b1));
-            if x < y { out.push((x, y)); }
-        }
-    }
+            (x < y).then_some((x, y))
+        })).collect()
+    };
+    let mut all = stored(wire[0]);
+    for name in &wire[1..] { all = both(&all, &stored(name)); }
+    out.extend(all);
     out
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_session(addr: SocketAddr, proto: Proto, id: &str, mix: &Arc<Vec<f32>>, track: &Arc<Vec<f32>>, deck_sr: u32, job: &Job, t0: Instant) -> Result<Option<Arc<StemBank>>> {
+fn run_session(addr: SocketAddr, proto: Proto, id: &str, wire: &[&str], mix: &Arc<Vec<f32>>, track: &Arc<Vec<f32>>, deck_sr: u32, job: &Job, t0: Instant) -> Result<Option<Arc<StemBank>>> {
     let frames = mix.len() / 2;
     let cancelled = || job.cancel.load(Ordering::Relaxed);
     let deck_frames = track.len() / 2;
@@ -305,7 +324,7 @@ fn run_session(addr: SocketAddr, proto: Proto, id: &str, mix: &Arc<Vec<f32>>, tr
     }
     log::info!("stemd: {addr} session {id}: {frames} frames up in {:.2}s", t0.elapsed().as_secs_f32());
 
-    let mut bank = StemBank::filling_split(track);
+    let mut bank = StemBank::filling_split_n(track, wire.len() + 1);
     bank.prepared = true;
     let bank = Arc::new(bank);
     let steps = deck_frames.div_ceil(step).max(1);
@@ -333,7 +352,7 @@ fn run_session(addr: SocketAddr, proto: Proto, id: &str, mix: &Arc<Vec<f32>>, tr
             let v = http(addr, "GET", &base, b"")?;
             if v.status != 200 { bail!("session gone ({})", v.status); }
             let vj = v.json()?;
-            ready = available(&vj, frames);
+            ready = available(&vj, frames, wire);
             match vj["state"].as_str() {
                 // Protocol 1 says `failed`; protocol 2 `closed`, with an `error`.
                 Some("failed" | "closed") => {
@@ -357,16 +376,15 @@ fn run_session(addr: SocketAddr, proto: Proto, id: &str, mix: &Arc<Vec<f32>>, tr
             let gain: f32 = r.header("x-stemd-gain").and_then(|g| g.parse().ok()).unwrap_or(1.0);
             Ok(r.body.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) / gain).collect())
         };
-        let (h, v) = (get("harmonics")?, get("vocals")?);
-        ensure!(h.len() == (s1 - s0) * 2 && v.len() == h.len(), "short range");
-        // Drums = the mix minus the others: the three sum exactly.
-        let d: Vec<f32> = (0..h.len()).map(|i| mix[s0 * 2 + i] - h[i] - v[i]).collect();
+        let parts = wire.iter().map(|n| get(n)).collect::<Result<Vec<_>>>()?;
+        ensure!(parts.iter().all(|p| p.len() == (s1 - s0) * 2), "short range");
+        // Drums = the mix minus the others: the stems sum exactly.
+        let d: Vec<f32> = (0..(s1 - s0) * 2).map(|i| mix[s0 * 2 + i] - parts.iter().map(|p| p[i]).sum::<f32>()).collect();
         let q = |x: &[f32]| -> Fetched { Fetched { from: s0, frames, data: x.iter().map(|v| (v / SPLIT_SCALE * 32768.0).round().clamp(-32768.0, 32767.0) as i16).collect() } };
-        let mut got: [Vec<i16>; 3] = Default::default();
-        for (s, x) in [&d, &v, &h].into_iter().enumerate() {
-            got[s] = stems::deck_span(&mut q(x), &mut dummy, RATE, deck_sr, a as isize, b as isize)?;
-        }
-        bank.write(a * 2, [&got[0], &got[1], &got[2]]);
+        let got = std::iter::once(&d).chain(&parts)
+            .map(|x| stems::deck_span(&mut q(x), &mut dummy, RATE, deck_sr, a as isize, b as isize))
+            .collect::<Result<Vec<_>>>()?;
+        bank.write(a * 2, &got);
         if n_done == 0 { let _ = job.bank.set(Arc::clone(&bank)); }
         done[k] = true;
         n_done += 1;
@@ -393,16 +411,21 @@ mod tests {
         let frames = 1_323_000;
         let whole = serde_json::json!({ "ready": [], "complete": true, "grid": { "stride_frames": 257_985 },
             "stems": [{ "name": "harmonics", "stored": "whole" }, { "name": "vocals", "stored": "whole" }] });
-        assert_eq!(available(&whole, frames), vec![(0, frames)]);
+        assert_eq!(available(&whole, frames, &THREE_WIRE), vec![(0, frames)]);
         let pieces = serde_json::json!({ "ready": [[0, 1000]], "grid": { "stride_frames": 100_000 },
             "stems": [{ "name": "harmonics", "stored": "pieces", "pieces": [[0, 4], [7, 14]] },
                       { "name": "vocals", "stored": "pieces", "pieces": [[2, 9]] }] });
-        assert_eq!(available(&pieces, frames), vec![(0, 1000), (200_000, 400_000), (700_000, 900_000)]);
+        assert_eq!(available(&pieces, frames, &THREE_WIRE), vec![(0, 1000), (200_000, 400_000), (700_000, 900_000)]);
         let one = serde_json::json!({ "ready": [], "grid": { "stride_frames": 100_000 },
             "stems": [{ "name": "harmonics", "stored": "whole" }, { "name": "vocals", "stored": "none" }] });
-        assert!(available(&one, frames).is_empty(), "only stretches both stems have");
+        assert!(available(&one, frames, &THREE_WIRE).is_empty(), "only stretches both stems have");
+        // Four stems: what bass, other and vocals all have.
+        let four = serde_json::json!({ "ready": [], "grid": { "stride_frames": 100_000 },
+            "stems": [{ "name": "bass", "stored": "whole" }, { "name": "other", "stored": "pieces", "pieces": [[0, 5]] },
+                      { "name": "vocals", "stored": "pieces", "pieces": [[3, 9]] }] });
+        assert_eq!(available(&four, frames, &FOUR_WIRE), vec![(300_000, 500_000)]);
         // Protocol 1 (OpenDeck's own server): `ready` only.
-        assert_eq!(available(&serde_json::json!({ "ready": [[5, 9]] }), frames), vec![(5, 9)]);
+        assert_eq!(available(&serde_json::json!({ "ready": [[5, 9]] }), frames, &THREE_WIRE), vec![(5, 9)]);
     }
 
     /// A split asked for while the browse is still looking waits for the
@@ -468,7 +491,7 @@ mod tests {
         let head = Arc::new(AtomicU64::new(RATE as u64 * 5 * 2));
         let job = Arc::new(Job { playhead: Some(Arc::clone(&head)), ..Default::default() });
         let (j, t) = (Arc::clone(&job), Arc::clone(&track));
-        let h = std::thread::spawn(move || load(addr, &t, RATE, &j));
+        let h = std::thread::spawn(move || load(addr, &t, RATE, 3, &j));
         let t0 = Instant::now();
         while !job.bank.get().is_some_and(|b| b.range_ready(RATE as usize * 5 * 2..RATE as usize * 6 * 2)) {
             assert!(t0.elapsed() < Duration::from_secs(20));
@@ -502,7 +525,7 @@ mod tests {
         let job = Arc::new(Job { playhead: Some(Arc::clone(&head)), ..Default::default() });
         let (j, t) = (Arc::clone(&job), Arc::clone(&track));
         let t0 = Instant::now();
-        let h = std::thread::spawn(move || load(addr, &t, 48_000, &j));
+        let h = std::thread::spawn(move || load(addr, &t, 48_000, 3, &j));
         let at = 48_000 * 60 * 2;
         while !job.bank.get().is_some_and(|b| b.range_ready(at..at + 48_000 * 2 * 4)) {
             assert!(!h.is_finished(), "no stems");
@@ -516,42 +539,54 @@ mod tests {
 
     /// A real stemd server (`OPENDECK_TEST_STEMD_SERVER=host:port`, e.g.
     /// stemd 0.3.0, protocol 2), a 48 kHz deck playing 40 s of a tone over
-    /// noise from 20 s in: the stems at the playhead arrive before the
-    /// whole track, the whole bank arrives, and the three stems sum to the
-    /// mix.  Skipped without the variable.
+    /// noise (new each run) from 20 s in, four stems then three: the stems
+    /// at the playhead arrive before the whole track, the whole bank
+    /// arrives with the stems asked for, and they sum to the mix.  The
+    /// second load is of a track the server has stored.  Skipped without
+    /// the variable.
     #[test]
     fn real_stemd_server_session() {
         let Ok(server) = std::env::var("OPENDECK_TEST_STEMD_SERVER") else { return };
         let addr: SocketAddr = server.to_socket_addrs().unwrap().next().unwrap();
         let sr = 48_000u32;
-        let mut x = 7u32; let mut lp = 0f32;
+        let mut x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() | 1;
+        let mut lp = 0f32;
         let track: Arc<Vec<f32>> = Arc::new((0..sr as usize * 40).flat_map(|i| {
             x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             lp = lp * 0.97 + ((x >> 16) as f32 / 32768.0 - 1.0) * 0.06;
             let v = (i as f32 * 220.0 * std::f32::consts::TAU / sr as f32).sin() * 0.3 + lp;
             [v, v * 0.9]
         }).collect());
-        let head = Arc::new(AtomicU64::new(sr as u64 * 20 * 2));
-        let job = Arc::new(Job { playhead: Some(Arc::clone(&head)), ..Default::default() });
-        let (j, t) = (Arc::clone(&job), Arc::clone(&track));
-        let t0 = Instant::now();
-        let h = std::thread::spawn(move || load(addr, &t, sr, &j));
-        let at = sr as usize * 20 * 2;
-        while !job.bank.get().is_some_and(|b| b.range_ready(at..at + sr as usize * 2 * 4)) {
-            assert!(!h.is_finished(), "no stems: {:?}", h.join().unwrap().map(|b| b.is_some()));
-            assert!(t0.elapsed() < Duration::from_secs(120), "no stems at the playhead");
-            std::thread::sleep(Duration::from_millis(20));
+        for n in [4usize, 3] {
+            let head = Arc::new(AtomicU64::new(sr as u64 * 20 * 2));
+            let job = Arc::new(Job { playhead: Some(Arc::clone(&head)), ..Default::default() });
+            let (j, t) = (Arc::clone(&job), Arc::clone(&track));
+            let t0 = Instant::now();
+            let h = std::thread::spawn(move || load(addr, &t, sr, n, &j));
+            let at = sr as usize * 20 * 2;
+            while !job.bank.get().is_some_and(|b| b.range_ready(at..at + sr as usize * 2 * 4)) {
+                assert!(!h.is_finished(), "{n} stems: none: {:?}", h.join().unwrap().map(|b| b.is_some()));
+                assert!(t0.elapsed() < Duration::from_secs(120), "{n} stems: none at the playhead");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            eprintln!("stemd, {n} stems: stems at the playhead (20 s) after {:.2}s", t0.elapsed().as_secs_f32());
+            let bank = h.join().unwrap().unwrap().expect("stems");
+            eprintln!("stemd, {n} stems: whole 40 s track after {:.1}s", t0.elapsed().as_secs_f32());
+            assert!(bank.complete());
+            assert_eq!(bank.count(), n);
+            assert_eq!(&*bank.labels, if n == 4 { &stems::FOUR[..] } else { &stems::THREE[..] });
+            // The stems sum to the mix (as it went through 44.1 kHz and back).
+            let back = crate::audio::resample_interleaved(&crate::audio::resample_interleaved(&track, 2, sr, RATE).unwrap(), 2, RATE, sr).unwrap();
+            let lv: Vec<Vec<f32>> = (0..n).map(|k| bank.stem_levels(k)).collect();
+            let skip = sr as usize;
+            let worst = (skip..track.len() - skip).map(|i| (lv.iter().map(|l| l[i]).sum::<f32>() - back[i]).abs()).fold(0f32, f32::max);
+            assert!(worst < 3e-3, "{n} stems don't sum to the mix: off by {worst}");
+            // The server's parts came through (not everything in drums).
+            let rms = |l: &[f32]| (l.iter().map(|v| v * v).sum::<f32>() / l.len() as f32).sqrt();
+            let shares: Vec<f32> = lv.iter().map(|l| rms(l)).collect();
+            eprintln!("stemd, {n} stems: rms {shares:?}");
+            assert!(shares[1..].iter().any(|r| *r > 0.01), "{n} stems: nothing but drums");
         }
-        eprintln!("stemd: stems at the playhead (20 s) after {:.2}s", t0.elapsed().as_secs_f32());
-        let bank = h.join().unwrap().unwrap().expect("stems");
-        eprintln!("stemd: whole 40 s track after {:.1}s", t0.elapsed().as_secs_f32());
-        assert!(bank.complete());
-        // drums + vocals + harmonics = the mix (as it went through 44.1 kHz and back)
-        let back = crate::audio::resample_interleaved(&crate::audio::resample_interleaved(&track, 2, sr, RATE).unwrap(), 2, RATE, sr).unwrap();
-        let (d, v, hm) = (bank.stem_levels(0), bank.stem_levels(1), bank.stem_levels(2));
-        let skip = sr as usize;
-        let worst = (skip..track.len() - skip).map(|i| (d[i] + v[i] + hm[i] - back[i]).abs()).fold(0f32, f32::max);
-        assert!(worst < 2e-3, "the stems don't sum to the mix: off by {worst}");
     }
 
     /// OpenDeck → OpenDeck through stemd sessions: a deck playing a track
@@ -596,7 +631,10 @@ mod tests {
             let head = Arc::new(AtomicU64::new((deck_sr as u64 * 10) * 2));
             let job = Arc::new(Job { playhead: Some(Arc::clone(&head)), ..Default::default() });
             let (j, t) = (Arc::clone(&job), Arc::clone(&track));
-            let h = std::thread::spawn(move || load(addr, &t, deck_sr, &j));
+            // OpenDeck's own server folds bass and other into harmonics: a
+            // deck set to four stems gets three from it.
+            let n = if deck_sr == 48_000 { 4 } else { 3 };
+            let h = std::thread::spawn(move || load(addr, &t, deck_sr, n, &j));
             let t0 = Instant::now();
             let at = deck_sr as usize * 10 * 2;
             while !job.bank.get().is_some_and(|b| b.range_ready(at..at + deck_sr as usize * 2 * 2)) {
@@ -606,6 +644,7 @@ mod tests {
             let early = job.bank.get().unwrap().clone();
             let bank = h.join().unwrap().unwrap().expect("stems");
             assert!(Arc::ptr_eq(&early, &bank) && bank.complete());
+            assert_eq!(bank.count(), 3, "{deck_sr} Hz");
             let d = bank.stem_levels(0);
             let skip = deck_sr as usize;   // the resampler's edges
             // What the stems can be: the track through the model's rate and back.

@@ -3073,7 +3073,7 @@ impl DeckApp {
                         if let Some(Err(e)) = other { log::info!("stems: live stems: {e:#}"); }
                         // A stemd server on the network (another OpenDeck, or
                         // stemd on a GPU): stems around the playhead first.
-                        match stemdclient::server().map(|a| (a, stemdclient::load(a, &track, sr, &j))) {
+                        match stemdclient::server().map(|a| (a, stemdclient::load(a, &track, sr, split_stems, &j))) {
                             Some((_, Ok(Some(b)))) => Ok(Some(b)),
                             Some((_, Err(e))) if j.cancel.load(std::sync::atomic::Ordering::Relaxed) => Err(e),
                             other => {
