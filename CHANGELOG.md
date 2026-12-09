@@ -47,6 +47,20 @@ All notable changes to this project will be documented in this file.
   player that serves neither still fails at once.
 
 ### Fixed
+- stemd client: stems from stemd 0.3.0 and later. That version moved
+  sessions to protocol 2 (`/v2/sessions`) and answers `/v1/sessions` with
+  `410`, so the deck never got stems from it. The client now speaks
+  protocol 2 when the server's `/v2/health` answers, and protocol 1
+  otherwise (stemd 0.2.0, another OpenDeck).
+- stemd client: a track stemd had split before (loaded again) never got
+  its stems. stemd serves it from storage, with nothing listed as ready,
+  and the client waited 60 s for ready ranges and gave up. Stored stems
+  now count as ready.
+- stemd client: the first split after startup went on without the server.
+  The mDNS search only began with that split, and the deck tries a
+  track's split once, so it had given up by the time the server was
+  found a second later. The search now starts with the deck, and a split
+  waits up to 4 s from its start for a server.
 - FOLLOW: a player cued before its track's first beat says beat 0, and
   the mirror's beat clock overflowed on it. Beat 0 now means the lead-in:
   the playhead runs on through it but waits at beat 1 for that beat's

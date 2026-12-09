@@ -6,7 +6,9 @@
 //!
 //! The server is `OPENDECK_STEMD_SERVER=host[:port]`, else the first
 //! `_stemd._tcp` found over mDNS that isn't this device.  `OPENDECK_STEMD_CLIENT=0`
-//! turns the client off.
+//! turns the client off.  It speaks stemd's protocol 2 (`/v2`, stemd 0.3.0
+//! on) when the server does, else protocol 1 (`/v1`: stemd 0.2.0, and
+//! OpenDeck's own server).
 //!
 //! Flow: open a session for the track at 44.1 kHz, put the window on the
 //! playhead, upload the track (the stretch at the playhead first), then
@@ -23,7 +25,7 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const RATE: u32 = 44_100;
@@ -34,10 +36,16 @@ const START_WAIT: Duration = Duration::from_secs(60);
 
 // ── finding a server ─────────────────────────────────────────────────────────
 
-static FOUND: OnceLock<Mutex<Option<SocketAddr>>> = OnceLock::new();
+/// The server found over mDNS, and when the browse began.
+struct Found { addr: Mutex<Option<SocketAddr>>, cv: Condvar, since: Instant }
 
-/// The stemd server to use, if any: `OPENDECK_STEMD_SERVER`, else one found
-/// over mDNS (looked for in the background from the first call on).
+static FOUND: OnceLock<Found> = OnceLock::new();
+
+/// How long a split waits, from the browse's start, for one to be found
+/// before it goes on without a server.  mDNS resolves stemd on a LAN in
+/// about a second.
+const FIND_WAIT: Duration = Duration::from_secs(4);
+
 /// Tests point the deck at an in-process server here (the environment is
 /// shared by every test in the process).
 #[cfg(test)]
@@ -47,6 +55,26 @@ pub(crate) static TEST_SERVER: Mutex<Option<SocketAddr>> = Mutex::new(None);
 #[cfg(test)]
 pub(crate) static TEST_DECKS: Mutex<()> = Mutex::new(());
 
+/// Look for a stemd server over mDNS from now on (once), so one is known by
+/// the time a track's STEMS open.  At startup; nothing with
+/// `OPENDECK_STEMD_SERVER` or `OPENDECK_STEMD_CLIENT=0`.
+pub fn discover() {
+    if cfg!(test) || std::env::var("OPENDECK_STEMD_CLIENT").is_ok_and(|v| v == "0") || std::env::var("OPENDECK_STEMD_SERVER").is_ok() { return; }
+    found();
+}
+
+fn found() -> &'static Found {
+    FOUND.get_or_init(|| {
+        std::thread::Builder::new().name("stemd-browse".into()).spawn(browse).ok();
+        Found { addr: Mutex::new(None), cv: Condvar::new(), since: Instant::now() }
+    })
+}
+
+/// The stemd server to use, if any: `OPENDECK_STEMD_SERVER`, else one found
+/// over mDNS.  Blocks (the stems job's thread) until the browse has had
+/// [`FIND_WAIT`]: a split asked for just after startup, or on a deck whose
+/// browse only starts now, would otherwise give up a moment before the
+/// server is found, and a track's split is tried once.
 pub fn server() -> Option<SocketAddr> {
     #[cfg(test)]
     { return *TEST_SERVER.lock().unwrap(); }
@@ -56,11 +84,17 @@ pub fn server() -> Option<SocketAddr> {
         let s = if s.contains(':') { s } else { format!("{s}:{}", opendeck_stemd::PORT) };
         return s.to_socket_addrs().ok().and_then(|mut a| a.next());
     }
-    let slot = FOUND.get_or_init(|| {
-        std::thread::Builder::new().name("stemd-browse".into()).spawn(browse).ok();
-        Mutex::new(None)
-    });
-    *slot.lock().unwrap()
+    let f = found();
+    let a = wait_found(f, FIND_WAIT);
+    if a.is_none() { log::info!("stemd: no server found over mDNS"); }
+    a
+}
+
+/// The server in `f`, waiting until `wait` after the browse began for one.
+fn wait_found(f: &Found, wait: Duration) -> Option<SocketAddr> {
+    let g = f.addr.lock().unwrap_or_else(|e| e.into_inner());
+    let left = wait.saturating_sub(f.since.elapsed());
+    *f.cv.wait_timeout_while(g, left, |a| a.is_none()).unwrap_or_else(|e| e.into_inner()).0
 }
 
 /// Browse `_stemd._tcp` and keep the first server that isn't this device.
@@ -73,7 +107,10 @@ fn browse() {
             let port = info.get_port();
             if let Some(ip) = info.get_addresses().iter().map(|a| a.to_ip_addr()).find(|ip| ip.is_ipv4() && !own.contains(ip)) {
                 log::info!("stemd: found a server at {ip}:{port} ({})", info.get_fullname());
-                if let Some(s) = FOUND.get() { *s.lock().unwrap() = Some(SocketAddr::new(ip, port)); }
+                if let Some(f) = FOUND.get() {
+                    *f.addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(SocketAddr::new(ip, port));
+                    f.cv.notify_all();
+                }
             }
         }
     }
@@ -89,10 +126,16 @@ impl Reply {
 }
 
 fn http(addr: SocketAddr, method: &str, path: &str, body: &[u8]) -> Result<Reply> {
+    http_typed(addr, method, path, "application/octet-stream", body)
+}
+
+/// A request whose body is `content_type` (stemd 0.3.0 refuses a window
+/// that isn't `application/json`).
+fn http_typed(addr: SocketAddr, method: &str, path: &str, content_type: &str, body: &[u8]) -> Result<Reply> {
     let mut c = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).with_context(|| format!("stemd {addr}"))?;
     c.set_read_timeout(Some(Duration::from_secs(30)))?;
     write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n", body.len())?;
-    if !body.is_empty() { write!(c, "Content-Type: application/octet-stream\r\n")?; }
+    if !body.is_empty() { write!(c, "Content-Type: {content_type}\r\n")?; }
     write!(c, "\r\n")?;
     c.write_all(body)?;
     let mut out = Vec::new();
@@ -127,43 +170,120 @@ impl SpanSource for Fetched {
 /// sessions, never started).
 pub fn load(addr: SocketAddr, track: &Arc<Vec<f32>>, deck_sr: u32, job: &Job) -> Result<Option<Arc<StemBank>>> {
     let t0 = Instant::now();
-    let h = http(addr, "GET", "/v1/health", b"")?;
-    if h.status != 200 { return Ok(None); }
-    let hj = h.json()?;
-    let text = String::from_utf8_lossy(&h.body);
+    let Some((proto, hj, text)) = health(addr)? else {
+        log::info!("stemd: {addr} has no health");
+        return Ok(None);
+    };
     if hj["sample_rate"].as_u64() != Some(RATE as u64) || hj["channels"].as_u64() != Some(2) || !text.contains("\"harmonics\"") || !text.contains("\"vocals\"") {
         log::info!("stemd: {addr} can't serve this deck");
+        return Ok(None);
+    }
+    if proto == Proto::V2 && hj["session"].is_null() {
+        log::info!("stemd: {addr} has no sessions (its model can't split segment by segment)");
         return Ok(None);
     }
     let cancelled = || job.cancel.load(Ordering::Relaxed);
     let mix = Arc::new(crate::audio::resample_interleaved(track, 2, deck_sr, RATE)?);
     let frames = mix.len() / 2;
     ensure!(frames > 0, "empty track");
-    let open = http(addr, "POST", &format!("/v1/sessions?frames={frames}&sample_rate={RATE}&channels=2&format=f32le&output_format=pcm32"), b"")?;
+    let base = proto.sessions();
+    let open = http(addr, "POST", &format!("{base}?frames={frames}&sample_rate={RATE}&channels=2&format=f32le&output_format=pcm32"), b"")?;
     if open.status != 201 && open.status != 200 {
         log::info!("stemd: {addr} has no sessions ({}): {}", open.status, String::from_utf8_lossy(&open.body));
         return Ok(None);
     }
     let id = open.json()?["id"].as_str().context("no session id")?.to_string();
-    let res = run_session(addr, &id, &mix, track, deck_sr, job, t0);
-    let _ = http(addr, "DELETE", &format!("/v1/sessions/{id}"), b"");
+    log::info!("stemd: {addr} session {id} open (protocol {})", proto as u8);
+    let res = run_session(addr, proto, &id, &mix, track, deck_sr, job, t0);
+    let _ = http(addr, "DELETE", &format!("{base}/{id}"), b"");
     if cancelled() { bail!("cancelled"); }
     res
 }
 
-fn ranges(v: &Value) -> Vec<(usize, usize)> {
-    v["ready"].as_array().map(|a| a.iter().filter_map(|r| Some((r[0].as_u64()? as usize, r[1].as_u64()? as usize))).collect()).unwrap_or_default()
+/// stemd's protocol: 1 (`/v1`, stemd 0.2.0 and earlier, and OpenDeck's own
+/// server) or 2 (`/v2`, stemd 0.3.0 on, where `/v1` keeps only health and
+/// whole-track jobs, and `/v1/sessions` answers `410`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Proto { V1 = 1, V2 = 2 }
+
+impl Proto {
+    fn sessions(self) -> &'static str { match self { Proto::V1 => "/v1/sessions", Proto::V2 => "/v2/sessions" } }
+
+    /// The window: split around `needle` first (30 s ahead, 2 s behind),
+    /// then the rest of the track.  Protocol 1 has one needle with an
+    /// `ahead` and a `behind`; protocol 2 a list of regions, each with its
+    /// own priority (0–49 before whole-track jobs, 50–99 only when none
+    /// wait) that ask for nothing outside them, so the rest of the track
+    /// is asked for too: after the needle, then before it.
+    fn window(self, needle: usize, frames: usize) -> serde_json::Value {
+        match self {
+            Proto::V1 => serde_json::json!({ "needle": needle, "ahead": { "frames": RATE * 30, "priority": "critical" }, "behind": { "frames": RATE * 2, "priority": "bonus" } }),
+            Proto::V2 => serde_json::json!({ "regions": [
+                { "at": needle, "ahead": RATE * 30, "behind": RATE * 2, "priority": 0 },
+                { "at": needle, "ahead": frames - needle, "priority": 10 },
+                { "at": needle, "behind": needle, "priority": 20 },
+            ] }),
+        }
+    }
 }
 
-fn run_session(addr: SocketAddr, id: &str, mix: &Arc<Vec<f32>>, track: &Arc<Vec<f32>>, deck_sr: u32, job: &Job, t0: Instant) -> Result<Option<Arc<StemBank>>> {
+/// The server's health and the protocol it speaks: `/v2/health` first,
+/// else `/v1/health`.  `None`: neither answers.
+fn health(addr: SocketAddr) -> Result<Option<(Proto, Value, String)>> {
+    for (proto, path) in [(Proto::V2, "/v2/health"), (Proto::V1, "/v1/health")] {
+        let h = http(addr, "GET", path, b"")?;
+        if h.status == 200 {
+            return Ok(Some((proto, h.json()?, String::from_utf8_lossy(&h.body).into_owned())));
+        }
+    }
+    Ok(None)
+}
+
+fn spans(v: &Value) -> Vec<(usize, usize)> {
+    v.as_array().map(|a| a.iter().filter_map(|r| Some((r[0].as_u64()? as usize, r[1].as_u64()? as usize))).collect()).unwrap_or_default()
+}
+
+/// Where in the track (source frames, half-open) both stems the client
+/// reads can be read: `ready` (split in memory), and in protocol 2 what
+/// the server has stored for the track.  A track stemd split before (the
+/// same track loaded again) is stored and never `ready`: its session is
+/// `complete` with `ready: []` and each stem `stored: whole`, or in
+/// `pieces` (spans of piece indexes; piece k is `k × stride_frames` on).
+fn available(v: &Value, frames: usize) -> Vec<(usize, usize)> {
+    let mut out = spans(&v["ready"]);
+    let stride = v["grid"]["stride_frames"].as_u64().unwrap_or(0) as usize;
+    let stored = |name: &str| -> Vec<(usize, usize)> {
+        let Some(st) = v["stems"].as_array().and_then(|a| a.iter().find(|s| s["name"] == name)) else { return Vec::new() };
+        match st["stored"].as_str() {
+            Some("whole") => vec![(0, frames)],
+            Some("pieces") if stride > 0 => spans(&st["pieces"]).into_iter()
+                .map(|(a, b)| ((a * stride).min(frames), (b * stride).min(frames))).filter(|(a, b)| a < b).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let (h, vo) = (stored("harmonics"), stored("vocals"));
+    for &(a0, a1) in &h {
+        for &(b0, b1) in &vo {
+            let (x, y) = (a0.max(b0), a1.min(b1));
+            if x < y { out.push((x, y)); }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session(addr: SocketAddr, proto: Proto, id: &str, mix: &Arc<Vec<f32>>, track: &Arc<Vec<f32>>, deck_sr: u32, job: &Job, t0: Instant) -> Result<Option<Arc<StemBank>>> {
     let frames = mix.len() / 2;
     let cancelled = || job.cancel.load(Ordering::Relaxed);
     let deck_frames = track.len() / 2;
     let src_of = |deck_frame: usize| (deck_frame as u64 * RATE as u64 / deck_sr as u64) as usize;
     let playhead = || job.playhead.as_ref().map_or(0, |p| p.load(Ordering::Relaxed) as usize / 2);
-    let window = |needle: usize| {
-        let body = serde_json::json!({ "needle": needle.min(frames - 1), "ahead": { "frames": RATE * 30, "priority": "critical" }, "behind": { "frames": RATE * 2, "priority": "bonus" } });
-        http(addr, "PUT", &format!("/v1/sessions/{id}/window"), body.to_string().as_bytes())
+    let base = format!("{}/{id}", proto.sessions());
+    let window = |needle: usize| -> Result<()> {
+        let body = proto.window(needle.min(frames - 1), frames);
+        let r = http_typed(addr, "PUT", &format!("{base}/window"), "application/json", body.to_string().as_bytes())?;
+        ensure!((200..300).contains(&r.status), "window: {} {}", r.status, String::from_utf8_lossy(&r.body));
+        Ok(())
     };
     // The needle the server splits from: the start of the deck step the
     // playhead is in, less the margin a step reads before itself, so the
@@ -180,8 +300,8 @@ fn run_session(addr: SocketAddr, id: &str, mix: &Arc<Vec<f32>>, track: &Arc<Vec<
         if cancelled() { bail!("cancelled"); }
         let (a, b) = (k * piece, ((k + 1) * piece).min(frames));
         let body: Vec<u8> = mix[a * 2..b * 2].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let r = http(addr, "PUT", &format!("/v1/sessions/{id}/pcm?offset={a}"), &body)?;
-        ensure!(r.status == 200, "upload {a}: {} {}", r.status, String::from_utf8_lossy(&r.body));
+        let r = http(addr, "PUT", &format!("{base}/pcm?offset={a}"), &body)?;
+        ensure!((200..300).contains(&r.status), "upload {a}: {} {}", r.status, String::from_utf8_lossy(&r.body));
     }
     log::info!("stemd: {addr} session {id}: {frames} frames up in {:.2}s", t0.elapsed().as_secs_f32());
 
@@ -210,12 +330,16 @@ fn run_session(addr: SocketAddr, id: &str, mix: &Arc<Vec<f32>>, track: &Arc<Vec<
             // Waiting: the deck jumped somewhere not split yet → move the window.
             let now = needle_for(playhead());
             if !done[at] && now != told { told = now; window(told)?; }
-            let v = http(addr, "GET", &format!("/v1/sessions/{id}"), b"")?;
+            let v = http(addr, "GET", &base, b"")?;
             if v.status != 200 { bail!("session gone ({})", v.status); }
             let vj = v.json()?;
-            ready = ranges(&vj);
+            ready = available(&vj, frames);
             match vj["state"].as_str() {
-                Some("failed") => { log::warn!("stemd: {addr} session {id} failed; {n_done} of {steps} steps have stems"); return Ok((n_done > 0).then_some(bank)); }
+                // Protocol 1 says `failed`; protocol 2 `closed`, with an `error`.
+                Some("failed" | "closed") => {
+                    log::warn!("stemd: {addr} session {id} {} ({}); {n_done} of {steps} steps have stems", vj["state"], vj["error"]);
+                    return Ok((n_done > 0).then_some(bank));
+                }
                 Some("ended") if ready.is_empty() => return Ok(None),
                 _ => {}
             }
@@ -228,7 +352,7 @@ fn run_session(addr: SocketAddr, id: &str, mix: &Arc<Vec<f32>>, track: &Arc<Vec<
         };
         let (a, b, s0, s1) = span(k);
         let get = |name: &str| -> Result<Vec<f32>> {
-            let r = http(addr, "GET", &format!("/v1/sessions/{id}/stems/{name}?from={s0}&to={s1}"), b"")?;
+            let r = http(addr, "GET", &format!("{base}/stems/{name}?from={s0}&to={s1}"), b"")?;
             ensure!(r.status == 200, "{name} {s0}..{s1}: {}", r.status);
             let gain: f32 = r.header("x-stemd-gain").and_then(|g| g.parse().ok()).unwrap_or(1.0);
             Ok(r.body.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) / gain).collect())
@@ -259,6 +383,56 @@ fn run_session(addr: SocketAddr, id: &str, mix: &Arc<Vec<f32>>, track: &Arc<Vec<
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    /// A track stemd already has (loaded again): its session is complete
+    /// with nothing `ready`, the stems stored whole or in pieces, and those
+    /// count as readable (on stemd 0.3.0 the deck waited 60 s for `ready`,
+    /// then gave up).
+    #[test]
+    fn stored_stems_count_as_ready() {
+        let frames = 1_323_000;
+        let whole = serde_json::json!({ "ready": [], "complete": true, "grid": { "stride_frames": 257_985 },
+            "stems": [{ "name": "harmonics", "stored": "whole" }, { "name": "vocals", "stored": "whole" }] });
+        assert_eq!(available(&whole, frames), vec![(0, frames)]);
+        let pieces = serde_json::json!({ "ready": [[0, 1000]], "grid": { "stride_frames": 100_000 },
+            "stems": [{ "name": "harmonics", "stored": "pieces", "pieces": [[0, 4], [7, 14]] },
+                      { "name": "vocals", "stored": "pieces", "pieces": [[2, 9]] }] });
+        assert_eq!(available(&pieces, frames), vec![(0, 1000), (200_000, 400_000), (700_000, 900_000)]);
+        let one = serde_json::json!({ "ready": [], "grid": { "stride_frames": 100_000 },
+            "stems": [{ "name": "harmonics", "stored": "whole" }, { "name": "vocals", "stored": "none" }] });
+        assert!(available(&one, frames).is_empty(), "only stretches both stems have");
+        // Protocol 1 (OpenDeck's own server): `ready` only.
+        assert_eq!(available(&serde_json::json!({ "ready": [[5, 9]] }), frames), vec![(5, 9)]);
+    }
+
+    /// A split asked for while the browse is still looking waits for the
+    /// server it finds (on the deck it took about 1 s, and the split, tried
+    /// once per track, had already gone on without one); with none found
+    /// it goes on once the wait is up.
+    #[test]
+    fn a_split_waits_for_the_browse_to_find_a_server() {
+        let f = Arc::new(Found { addr: Mutex::new(None), cv: Condvar::new(), since: Instant::now() });
+        let g = Arc::clone(&f);
+        let addr: SocketAddr = "192.168.178.108:8420".parse().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            *g.addr.lock().unwrap() = Some(addr);
+            g.cv.notify_all();
+        });
+        let t = Instant::now();
+        assert_eq!(wait_found(&f, Duration::from_secs(4)), Some(addr));
+        assert!(t.elapsed() < Duration::from_secs(2), "returned as soon as it was found");
+        assert_eq!(wait_found(&f, Duration::from_secs(4)), Some(addr), "found: no wait");
+
+        let none = Found { addr: Mutex::new(None), cv: Condvar::new(), since: Instant::now() };
+        let t = Instant::now();
+        assert_eq!(wait_found(&none, Duration::from_millis(300)), None);
+        assert!(t.elapsed() >= Duration::from_millis(290));
+        // The wait counts from the browse's start, not from each ask.
+        let t = Instant::now();
+        assert_eq!(wait_found(&none, Duration::from_millis(300)), None);
+        assert!(t.elapsed() < Duration::from_millis(100));
+    }
 
     /// A jump while the session runs: the deck's playhead moves to a part
     /// not split yet, the client moves the window there, and the server's
@@ -338,6 +512,46 @@ mod tests {
         let bank = h.join().unwrap().unwrap().expect("stems");
         eprintln!("stemd session: whole {:.0}s track after {:.1}s", track.len() as f32 / 96_000.0, t0.elapsed().as_secs_f32());
         assert!(bank.complete());
+    }
+
+    /// A real stemd server (`OPENDECK_TEST_STEMD_SERVER=host:port`, e.g.
+    /// stemd 0.3.0, protocol 2), a 48 kHz deck playing 40 s of a tone over
+    /// noise from 20 s in: the stems at the playhead arrive before the
+    /// whole track, the whole bank arrives, and the three stems sum to the
+    /// mix.  Skipped without the variable.
+    #[test]
+    fn real_stemd_server_session() {
+        let Ok(server) = std::env::var("OPENDECK_TEST_STEMD_SERVER") else { return };
+        let addr: SocketAddr = server.to_socket_addrs().unwrap().next().unwrap();
+        let sr = 48_000u32;
+        let mut x = 7u32; let mut lp = 0f32;
+        let track: Arc<Vec<f32>> = Arc::new((0..sr as usize * 40).flat_map(|i| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            lp = lp * 0.97 + ((x >> 16) as f32 / 32768.0 - 1.0) * 0.06;
+            let v = (i as f32 * 220.0 * std::f32::consts::TAU / sr as f32).sin() * 0.3 + lp;
+            [v, v * 0.9]
+        }).collect());
+        let head = Arc::new(AtomicU64::new(sr as u64 * 20 * 2));
+        let job = Arc::new(Job { playhead: Some(Arc::clone(&head)), ..Default::default() });
+        let (j, t) = (Arc::clone(&job), Arc::clone(&track));
+        let t0 = Instant::now();
+        let h = std::thread::spawn(move || load(addr, &t, sr, &j));
+        let at = sr as usize * 20 * 2;
+        while !job.bank.get().is_some_and(|b| b.range_ready(at..at + sr as usize * 2 * 4)) {
+            assert!(!h.is_finished(), "no stems: {:?}", h.join().unwrap().map(|b| b.is_some()));
+            assert!(t0.elapsed() < Duration::from_secs(120), "no stems at the playhead");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!("stemd: stems at the playhead (20 s) after {:.2}s", t0.elapsed().as_secs_f32());
+        let bank = h.join().unwrap().unwrap().expect("stems");
+        eprintln!("stemd: whole 40 s track after {:.1}s", t0.elapsed().as_secs_f32());
+        assert!(bank.complete());
+        // drums + vocals + harmonics = the mix (as it went through 44.1 kHz and back)
+        let back = crate::audio::resample_interleaved(&crate::audio::resample_interleaved(&track, 2, sr, RATE).unwrap(), 2, RATE, sr).unwrap();
+        let (d, v, hm) = (bank.stem_levels(0), bank.stem_levels(1), bank.stem_levels(2));
+        let skip = sr as usize;
+        let worst = (skip..track.len() - skip).map(|i| (d[i] + v[i] + hm[i] - back[i]).abs()).fold(0f32, f32::max);
+        assert!(worst < 2e-3, "the stems don't sum to the mix: off by {worst}");
     }
 
     /// OpenDeck → OpenDeck through stemd sessions: a deck playing a track
