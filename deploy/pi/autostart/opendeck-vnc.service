@@ -1,0 +1,24 @@
+# Remote screen for the deck: wayvnc shares cage's output over VNC and
+# feeds clicks and keys back in (wlr-screencopy, virtual pointer/keyboard),
+# so the deck can be seen and pressed from another machine (macOS: Finder →
+# Go → Connect to Server → vnc://<deck>).  Installed by install.sh --vnc,
+# which fills in @USER@ and @UID@ and writes the login to
+# ~/.config/wayvnc/config.  Runs only while the deck does.
+[Unit]
+Description=OpenDeck remote screen (wayvnc)
+BindsTo=opendeck.service
+After=opendeck.service
+ConditionPathExists=/usr/bin/wayvnc
+
+[Service]
+User=@USER@
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@ WAYLAND_DISPLAY=wayland-0
+# opendeck.service is up as soon as cage starts, a moment before cage opens
+# its Wayland socket: wait for it (or fail, and retry below).
+ExecStartPre=/bin/sh -c 'for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && exit 0; sleep 0.1; done; exit 1'
+ExecStart=/usr/bin/wayvnc
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=opendeck.service
