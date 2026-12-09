@@ -17,7 +17,7 @@
 use crate::browser::Browser;
 use crate::input::{ControlEvent, Event, Screen as TopScreen, UiEvent};
 use crate::screen::ScreenView;
-use crate::settings::{Setting, MENU};
+use crate::settings::Setting;
 use crate::taglist::TagList;
 use crate::screen::{bars_to_next, cover, fit_size, needle_touch, stem_touch, tap, wave_touch};
 use crate::settings::Settings;
@@ -2849,7 +2849,8 @@ fn draw_tag_list(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, tags: &TagList, u: 
 /// rotary moves the highlight; its press (or a tap on the row) steps the value.
 fn draw_utility(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, settings: &Settings, cursor: usize, u: f32, out: &mut Vec<Event>) {
     let sc = lay.screen;
-    let rows: Vec<Row> = MENU.iter().map(|(s, name)| Row {
+    let menu = crate::settings::menu();
+    let rows: Vec<Row> = menu.iter().map(|(s, name)| Row {
         icon: RowIcon::None, text: name, tagged: false, played: false, stems: false,
         value: Some(match s { Setting::Stems => snap.stems.state.menu_value().unwrap_or_else(|| settings.value(*s)), _ => settings.value(*s) }),
     }).collect();
@@ -3141,6 +3142,7 @@ mod key_shift_panel_tests {
 #[cfg(test)]
 mod utility_tests {
     use super::*;
+    use crate::settings::MENU;
     use egui::{Event as E, PointerButton, RawInput};
 
     /// One frame of MENU with `cursor` highlighted: its events, and each
