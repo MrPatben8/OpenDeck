@@ -16,8 +16,7 @@
 
 use crate::browser::Browser;
 use crate::input::{ControlEvent, Event, Screen as TopScreen, UiEvent};
-use crate::screen::ScreenView;
-use crate::settings::Setting;
+use crate::screen::{MenuPage, ScreenView};
 use crate::taglist::TagList;
 use crate::screen::{bars_to_next, cover, fit_size, needle_touch, stem_touch, tap, wave_touch};
 use crate::settings::Settings;
@@ -350,8 +349,9 @@ pub fn draw(ctx: &egui::Context, snap: &DeckSnapshot, lay: &Layout, view: &Scree
             ScreenView::Browse(b) => return draw_browse(ui, snap, lay, b, tag_list, u, out),
             ScreenView::Source(b, cursor, loaded) => return draw_source(ui, snap, lay, b, *cursor, *loaded, u, out),
             ScreenView::TagList => return draw_tag_list(ui, snap, lay, tag_list, u, out),
-            ScreenView::Menu(_, _, true) => return draw_about(ui, snap, lay, u, out),
-            ScreenView::Menu(settings, cursor, false) => return draw_utility(ui, snap, lay, settings, *cursor, u, out),
+            ScreenView::Menu(_, _, MenuPage::About) => return draw_about(ui, snap, lay, u, out),
+            ScreenView::Menu(_, _, MenuPage::StemServer) => return draw_stem_server(ui, snap, lay, u, out),
+            ScreenView::Menu(settings, cursor, MenuPage::List) => return draw_utility(ui, snap, lay, settings, *cursor, u, out),
             ScreenView::Info => draw_info(ui, ctx, snap, lay, u, out),
             ScreenView::Playback | ScreenView::Perform | ScreenView::History(..) => {
                 draw_header(ui, ctx, snap, lay, u, out);
@@ -2668,7 +2668,7 @@ fn draw_utility(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, settings: &Settings,
     let menu = crate::settings::menu();
     let rows: Vec<Row> = menu.iter().map(|(s, name)| Row {
         icon: RowIcon::None, text: name, tagged: false, played: false, stems: false,
-        value: Some(match s { Setting::Stems => snap.stems.state.menu_value().unwrap_or_else(|| settings.value(*s)), _ => settings.value(*s) }),
+        value: Some(crate::screen::menu_value(settings, snap, *s)),
     }).collect();
     draw_list_header(ui, snap, lay, "UTILITY", false, cached_tile(), u, out);
     let pane = Rect::from_min_max(Pos2::new(sc.min.x + 92.0 * u, sc.min.y + 92.0 * u), Pos2::new(sc.max.x, sc.min.y + 628.0 * u));
@@ -2678,6 +2678,27 @@ fn draw_utility(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, settings: &Settings,
     for (i, _) in menu.iter().enumerate() {
         let rr = Rect::from_min_size(Pos2::new(pane.min.x, pane.min.y + 60.0 * u + ROW_H * u * i as f32), Vec2::new(pane.width(), ROW_H * u));
         if tap(ui, rr, &format!("cdj-util-{i}")).0 { out.push(Event::Ui(UiEvent::MenuTap(i))); }
+    }
+    draw_status_strip(ui, snap, lay, u, out);
+}
+
+/// MENU → STEM SERVER: where stems are split over the network, whether it
+/// answers, what it runs, and how the last split went.  BACK returns to
+/// the list.
+fn draw_stem_server(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, u: f32, out: &mut Vec<Event>) {
+    let sc = lay.screen;
+    draw_list_header(ui, snap, lay, "STEM SERVER", false, cached_tile(), u, out);
+    let pane = Rect::from_min_max(Pos2::new(sc.min.x + 92.0 * u, sc.min.y + 92.0 * u), Pos2::new(sc.max.x, sc.min.y + 628.0 * u));
+    let p = ui.painter();
+    p.rect_filled(Rect::from_min_max(Pos2::new(sc.min.x, pane.min.y), Pos2::new(pane.min.x, pane.max.y)), 0.0, COLUMN);
+    p.rect_filled(pane, 0.0, Color32::BLACK);
+    let x = pane.min.x + 40.0 * u;
+    let lines = snap.stem_server.lines(std::time::Instant::now());
+    let gap = 48.0_f32.min((pane.height() / u - 60.0) / lines.len().max(1) as f32);
+    for (i, (cap, val)) in lines.iter().enumerate() {
+        let y = pane.min.y + (36.0 + gap * i as f32) * u;
+        label(ui, Pos2::new(x, y), Align2::LEFT_TOP, *cap, 18.0, u, Color32::from_rgb(170, 170, 170));
+        label(ui, Pos2::new(x + 170.0 * u, y - 3.0 * u), Align2::LEFT_TOP, val, 24.0, u, if i == 0 { ZOOM_BLUE } else { TEXT });
     }
     draw_status_strip(ui, snap, lay, u, out);
 }

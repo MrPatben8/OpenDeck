@@ -1006,11 +1006,22 @@ pub(crate) fn draw_faceplate(ui: &Ui, ctx: &egui::Context, snap: &DeckSnapshot, 
 
 // ── Drawing ───────────────────────────────────────────────────────────────────
 
+/// MENU: the settings list, or a page one of its rows opens (BACK returns).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MenuPage {
+    #[default]
+    List,
+    /// The version, support and the deck's addresses.
+    About,
+    /// The stemd server stems are split on, and the last split.
+    StemServer,
+}
+
 /// Draw the screen and collect the touch events it produced this frame.
 /// Which screen the LCD shows; the top / middle band follows it.
 #[derive(Clone, Copy)]
 pub enum ScreenView<'a> {
-    Playback, Browse(&'a Browser), Info, Perform, TagList, Menu(&'a Settings, usize, bool),
+    Playback, Browse(&'a Browser), Info, Perform, TagList, Menu(&'a Settings, usize, MenuPage),
     /// SOURCE (CDJ-3000 skin only): the browser's sources, the highlighted
     /// row, and where the loaded track came from.
     Source(&'a Browser, usize, Option<&'a crate::browser::Load>),
@@ -1097,8 +1108,9 @@ pub fn draw(
                 // INFO: the middle band shows the loaded track's details.
                 ScreenView::Info => draw_info_screen(ui, snap, lay, h),
                 // MENU / UTILITY: the settings list.
-                ScreenView::Menu(_, _, true) => draw_about(ui, &snap.ip_line, lay, h),
-                ScreenView::Menu(settings, cursor, false) => draw_menu(ui, settings, snap.stems.state, cursor, lay, h, out),
+                ScreenView::Menu(_, _, MenuPage::About) => draw_about(ui, &snap.ip_line, lay, h),
+                ScreenView::Menu(_, _, MenuPage::StemServer) => draw_stem_server(ui, &snap.stem_server, lay, h),
+                ScreenView::Menu(settings, cursor, MenuPage::List) => draw_menu(ui, settings, snap, cursor, lay, h, out),
                 ScreenView::Playback | ScreenView::History(..) => {
                     draw_title(ui, snap, lay, h);
                     draw_phase(ui, snap, lay, h, out);
@@ -1251,7 +1263,7 @@ pub const APP_VERSION: &str = match option_env!("OPENDECK_VERSION") {
 };
 pub const SUPPORT_LINE: &str = "support@audiodestrukt.com   ·   audiodestrukt.com/opendeck";
 
-fn draw_menu(ui: &Ui, settings: &Settings, stems: StemsState, cursor: usize, lay: &Layout, h: f32, out: &mut Vec<Event>) {
+fn draw_menu(ui: &Ui, settings: &Settings, snap: &DeckSnapshot, cursor: usize, lay: &Layout, h: f32, out: &mut Vec<Event>) {
     let p = ui.painter();
     let hdr = lay.title;
     p.rect_filled(hdr, 0.0, BAR);
@@ -1275,11 +1287,42 @@ fn draw_menu(ui: &Ui, settings: &Settings, stems: StemsState, cursor: usize, lay
         let ink = if sel { BG } else { TEXT };
         text(ui, Pos2::new(row.min.x + h * 0.02, row.center().y), Align2::LEFT_CENTER, *label, h * 0.028, ink);
         text(ui, Pos2::new(row.max.x - h * 0.02, row.center().y), Align2::RIGHT_CENTER,
-             match setting { crate::settings::Setting::Stems => stems.menu_value().unwrap_or_else(|| settings.value(*setting)), _ => settings.value(*setting) },
+             menu_value(settings, snap, *setting),
              h * 0.028, if sel { BG } else { BLUE });
         if clicked { out.push(Event::Ui(UiEvent::MenuTap(i))); }
     }
 
+}
+
+/// A MENU row's value: the setting's, or what the deck knows now (STEMS
+/// while the model downloads, STEM SERVER's status).  Both skins.
+pub(crate) fn menu_value(settings: &Settings, snap: &DeckSnapshot, s: crate::settings::Setting) -> String {
+    use crate::settings::Setting;
+    match s {
+        Setting::Stems => snap.stems.state.menu_value().unwrap_or_else(|| settings.value(s)),
+        Setting::StemServer => snap.stem_server.summary(),
+        _ => settings.value(s),
+    }
+}
+
+/// MENU → STEM SERVER: where stems are split over the network, whether it
+/// answers, what it runs, and how the last split went.  BACK returns.
+fn draw_stem_server(ui: &Ui, st: &crate::stemdclient::Status, lay: &Layout, h: f32) {
+    let p = ui.painter();
+    let hdr = lay.title;
+    p.rect_filled(hdr, 0.0, BAR);
+    text(ui, Pos2::new(hdr.min.x + h * 0.02, hdr.center().y), Align2::LEFT_CENTER, "STEM SERVER", h * 0.030, TEXT);
+    text(ui, Pos2::new(hdr.max.x - h * 0.02, hdr.center().y), Align2::RIGHT_CENTER, "BACK: return", h * 0.020, DIM);
+    let body = middle_band(lay);
+    p.rect_filled(body, 0.0, BG);
+    let x = body.min.x + h * 0.045;
+    let lines = st.lines(std::time::Instant::now());
+    let gap = (h * 0.040).min((body.height() - h * 0.06) / lines.len().max(1) as f32);
+    for (i, (cap, val)) in lines.iter().enumerate() {
+        let y = body.min.y + h * 0.03 + gap * i as f32;
+        text(ui, Pos2::new(x, y), Align2::LEFT_TOP, *cap, h * 0.020, DIM);
+        text(ui, Pos2::new(x + h * 0.22, y), Align2::LEFT_TOP, val, h * 0.024, if i == 0 { BLUE } else { TEXT });
+    }
 }
 
 /// MENU → ABOUT: the version to quote, where to write, and this deck's

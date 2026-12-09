@@ -735,8 +735,8 @@ struct DeckApp {
     /// MENU / UTILITY settings; persisted (see settings.rs).
     settings:     settings::Settings,
     menu_cursor:  usize,
-    /// MENU's ABOUT screen is open (the version, support, addresses).
-    about:        bool,
+    /// MENU's list, or the ABOUT or STEM SERVER page one of its rows opened.
+    menu_page:    screen::MenuPage,
     /// SOURCE screen: highlighted row.
     source_cursor: usize,
     /// Where the loaded track came from (marks its SOURCE row "Loaded").
@@ -1065,6 +1065,7 @@ fn make_snapshot<'a>(
         link_addr:     String::new(),
         ip_line:       String::new(),
         link_peers:    String::new(),
+        stem_server:   Default::default(),
         cols_visible:  ZOOM_LEVELS[ZOOM_DEFAULT],
         local_wave: None, remote_wave: None, peers: Vec::new(), info_player: 0, remote_info: None,
         beat_grid,
@@ -1196,7 +1197,7 @@ impl DeckApp {
             tag_list,
             settings,
             menu_cursor:       0,
-            about:             false,
+            menu_page:         screen::MenuPage::List,
             source_cursor:     0,
             loaded,
             // Dev: OPENDECK_HISTORY=a.mp3:b.mp3 seeds LOAD PREVIOUS TRACK.
@@ -1743,7 +1744,7 @@ impl DeckApp {
                     // The CDJ-3000 stays in SEARCH on BACK (its SEARCH key leaves).
                     ScreenMode::Browse if self.settings.skin == settings::Skin::Cdj3000 && self.browser.in_search() => {}
                     ScreenMode::Browse  => self.browser.back(),
-                    ScreenMode::Menu if self.about => self.about = false,
+                    ScreenMode::Menu if self.menu_page != screen::MenuPage::List => self.menu_page = screen::MenuPage::List,
                     ScreenMode::TagList | ScreenMode::Menu | ScreenMode::Source | ScreenMode::History => self.screen_mode = ScreenMode::Playback,
                     _ => {}
                 }
@@ -2047,10 +2048,12 @@ impl DeckApp {
                 }
                 TopScreen::Menu => {
                     // MENU / UTILITY: the settings list.
-                    self.about = false;
+                    self.menu_page = screen::MenuPage::List;
                     self.screen_mode = if self.screen_mode == ScreenMode::Menu {
                         ScreenMode::Playback
                     } else {
+                        // The STEM SERVER row's status, fresh.
+                        stemdclient::refresh();
                         ScreenMode::Menu
                     };
                     log::info!("screen → {:?}", self.screen_mode);
@@ -2418,6 +2421,7 @@ impl DeckApp {
                         "browse" => { self.browser.refresh(); ScreenMode::Browse }
                         "taglist" => ScreenMode::TagList,
                         "menu" => ScreenMode::Menu,
+                        "stem-server" => { self.menu_page = screen::MenuPage::StemServer; stemdclient::refresh(); ScreenMode::Menu }
                         "source" => ScreenMode::Source,
                         "history" => ScreenMode::History,
                         "perform" => ScreenMode::Perform,
@@ -2802,7 +2806,13 @@ impl DeckApp {
     /// Step a MENU setting and apply whatever it controls at runtime.
     fn cycle_setting(&mut self, s: settings::Setting) {
         // ABOUT is a screen, not a value: the row opens it, BACK closes it.
-        if s == settings::Setting::About { self.about = true; log::info!("screen → ABOUT"); return; }
+        if s == settings::Setting::About { self.menu_page = screen::MenuPage::About; log::info!("screen → ABOUT"); return; }
+        if s == settings::Setting::StemServer {
+            self.menu_page = screen::MenuPage::StemServer;
+            stemdclient::refresh();
+            log::info!("screen → STEM SERVER");
+            return;
+        }
         // Held by --fixed-screen (the rows are not even shown).
         if settings::fixed_screen() && matches!(s, settings::Setting::Skin | settings::Setting::DeckView) { return; }
         let old_range = self.settings.tempo_range;
@@ -3948,6 +3958,7 @@ impl DeckApp {
             snap.link_peers = self.link.peers_summary();
         }
         snap.ip_line = ip_line;
+        if self.screen_mode == ScreenMode::Menu { snap.stem_server = stemdclient::status(); }
         snap.loading = self.loading.as_deref();
         if let Some(st) = self.follow_view() { follow_overlay(&st, &mut snap); }
         Self::fill_waves(&mut snap, &self.waveform, &self.link, &self.remote, self.browser.db_handle(), &self.egui_ctx, self.screen_mode == ScreenMode::Info);
@@ -4082,7 +4093,7 @@ impl DeckApp {
             ScreenMode::Info     => screen::ScreenView::Info,
             ScreenMode::Perform  => screen::ScreenView::Perform,
             ScreenMode::TagList  => screen::ScreenView::TagList,
-            ScreenMode::Menu     => screen::ScreenView::Menu(&self.settings, self.menu_cursor, self.about),
+            ScreenMode::Menu     => screen::ScreenView::Menu(&self.settings, self.menu_cursor, self.menu_page),
             // The XDJ has no SOURCE screen (its source keys sit in BROWSE).
             ScreenMode::Source if !cdj => screen::ScreenView::Browse(&self.browser),
             ScreenMode::Source   => screen::ScreenView::Source(&self.browser, self.source_cursor, self.loaded.as_ref()),
@@ -4210,6 +4221,7 @@ impl DeckApp {
             snap.link_peers = self.link.peers_summary();
         }
         snap.ip_line = ip_line;
+        if self.screen_mode == ScreenMode::Menu { snap.stem_server = stemdclient::status(); }
         snap.loading = self.loading.as_deref();
         if let Some(st) = follow_st { follow_overlay(&st, &mut snap); }
         Self::fill_waves(&mut snap, &self.waveform, &self.link, &self.remote, self.browser.db_handle(), &self.egui_ctx, self.screen_mode == ScreenMode::Info);
@@ -5943,6 +5955,30 @@ mod anlz_grid_tests {
     }
 }
 
+/// MENU → STEM SERVER: the row (after STEM SPLIT) opens the stem server's
+/// page; BACK returns to the list; no setting changes.
+#[cfg(test)]
+mod stem_server_page_tests {
+    use super::deck_harness::*;
+    use super::*;
+
+    #[test]
+    fn the_stem_server_row_opens_its_page_and_back_returns_to_the_list() {
+        let mut d = deck(1.0);
+        let menu = settings::menu();
+        let i = menu.iter().position(|(s, _)| *s == settings::Setting::StemServer).expect("a STEM SERVER row");
+        assert_eq!(menu[i - 1].0, settings::Setting::StemSplit, "right after STEM SPLIT");
+        d.screen_mode = ScreenMode::Menu;
+        let before = d.settings.clone();
+        d.apply(Event::Ui(UiEvent::MenuTap(i)));
+        assert_eq!(d.menu_page, crate::screen::MenuPage::StemServer, "the page is open");
+        assert_eq!(d.settings, before, "no setting changed");
+        d.apply(Event::Deck(opendeck_protocol::ControlEvent::Back));
+        assert_eq!(d.menu_page, crate::screen::MenuPage::List, "BACK closes it");
+        assert_eq!(d.screen_mode, ScreenMode::Menu, "back on the list");
+    }
+}
+
 /// MENU → ABOUT: the last row opens the version / support / addresses
 /// screen; BACK returns to the list; no setting changes.
 #[cfg(test)]
@@ -5959,10 +5995,10 @@ mod about_tests {
         d.screen_mode = ScreenMode::Menu;
         let before = d.settings.clone();
         d.apply(Event::Ui(UiEvent::MenuTap(last)));
-        assert!(d.about, "ABOUT open");
+        assert_eq!(d.menu_page, crate::screen::MenuPage::About, "ABOUT open");
         assert_eq!(d.settings, before, "no setting changed");
         d.apply(Event::Deck(opendeck_protocol::ControlEvent::Back));
-        assert!(!d.about, "BACK closes it");
+        assert_eq!(d.menu_page, crate::screen::MenuPage::List, "BACK closes it");
         assert_eq!(d.screen_mode, ScreenMode::Menu, "back on the list");
         d.apply(Event::Deck(opendeck_protocol::ControlEvent::Back));
         assert_eq!(d.screen_mode, ScreenMode::Playback, "and BACK again leaves MENU");

@@ -12,7 +12,7 @@
 //! | `jogmode=cdj` / `jogmode=vinyl` | JOG MODE (not saved) |
 //! | `jog=<delta>x<frames>` | one jog delta per frame for that many frames |
 //! | `shiftsync` / `snapgrid` / `gridreset` | the GRID ADJUST actions |
-//! | `screen=browse` (`taglist`, `menu`, `source`, `history`, `perform`, `perform-stems`, `playback`) | open that screen (`perform-stems`: PERFORM with the STEMS pads) |
+//! | `screen=browse` (`taglist`, `menu`, `stem-server`, `source`, `history`, `perform`, `perform-stems`, `playback`) | open that screen (`perform-stems`: PERFORM with the STEMS pads; `stem-server`: MENU → STEM SERVER) |
 //! | `stems=<drums>,<vocal>,<harmonics>` (or four levels, in a 4-stem bank's order) | set the stem levels (0..1) |
 //! | `source=<label>` | SOURCE: open the source whose label starts with it (`USB: CDJ2`, `USB`) and show BROWSE |
 //! | `open=<row name>` | BROWSE: highlight the row with that name (or the first starting with it) and enter it |
