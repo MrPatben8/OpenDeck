@@ -51,6 +51,10 @@ What it sets up:
 - **Music on the deck:** `~/Music` of the user it runs as is the deck's
   own library (SOURCE's folder row, and what other players can load from it
   over LINK); `OPENDECK_MUSIC=/path` in the settings picks another folder.
+  With no such folder the row is the folder the deck started in (`/` under
+  systemd). `OPENDECK_HIDE_LOCAL=1` (or `--hide-local`) drops that row:
+  SOURCE and the browser's top level then list only USB sticks and LINK,
+  and BACK and SEARCH stay out of the deck's own disk.
 - **Settings:** `/etc/default/opendeck` (`KEY=value`; the binary's path,
   `OPENDECK_FULLSCREEN=1`, and any other `OPENDECK_*` setting). Then
   `sudo systemctl restart opendeck`.
@@ -58,6 +62,19 @@ What it sets up:
 See the screen over the network (no cost when unused):
 `XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=wayland-0 grim -o DSI-1 shot.png`
 on the Pi (grim is in Raspberry Pi OS).
+
+See and press it remotely: `install.sh --vnc` adds `opendeck-vnc.service`,
+[wayvnc](https://github.com/any1/wayvnc) on port 5900 while the deck runs.
+It shares the screen, and clicks and keys come back in as touches and key
+presses. On a Mac: Finder → Go → Connect to Server → `vnc://<deck>`, or
+any VNC viewer. The first run makes a random password in
+`~/.config/wayvnc/config` and prints it. Screen Sharing talks the old RFB
+3.3 protocol to non-Apple servers, with classic VNC (DES) login, which
+needs wayvnc 0.10 / neatvnc 1.0 or later (Debian trixie ships 0.9, which
+refuses it with "Unsupported version"; other viewers still work). DES login
+is weak and the session is not encrypted, so keep it to a trusted network.
+wayvnc pulls in about 165 MB of codec libraries, and costs nothing while no
+one is connected.
 
 An HDMI monitor plugged in at boot is not a mirror: cage lays it beside
 the panel and stretches the deck over both (the panel shows a corner, and

@@ -529,6 +529,10 @@ pub struct Browser {
     preview:   std::cell::RefCell<Option<(PathBuf, Vec<(bool, String)>)>>,
     /// The folder freedj started in: the SOURCE screen's local row.
     home:      PathBuf,
+    /// `--hide-local` / OPENDECK_HIDE_LOCAL: the deck's own filesystem is no
+    /// source.  SOURCE lists only sticks and LINK; the top level lists only
+    /// their rows; BACK, SEARCH and saved positions never reach `home`.
+    hide_local: bool,
     /// Tracks loaded this session (the CDJ draws them green in lists).
     played:    Vec<Load>,
     /// SEARCH: the typed text, and the audio files under a folder (built
@@ -616,6 +620,7 @@ impl Browser {
             after_list: None,
             preview: Default::default(),
             home: start.clone(),
+            hide_local: false,
             played: Vec::new(),
             search_query: String::new(),
             fs_index: Default::default(),
@@ -635,6 +640,19 @@ impl Browser {
     }
 
     pub fn entries(&self) -> &[Entry] { &self.entries }
+
+    /// Hide the deck's own filesystem (see `hide_local`).  Call before
+    /// `load_positions`.
+    pub fn set_hide_local(&mut self, hide: bool) {
+        self.hide_local = hide;
+        // BACK at the top level would climb into the parent folder.
+        if hide { self.floor = Some(self.home.clone()); }
+        self.rebuild();
+    }
+
+    /// `home` is on screen as a source: browsed at the top level, or the
+    /// deepest folder SEARCH would index.
+    fn home_hidden(&self, dir: &Path) -> bool { self.hide_local && dir == self.home }
 
     /// A track was loaded: lists mark it as played this session.
     pub fn note_played(&mut self, l: &Load) {
@@ -958,6 +976,8 @@ impl Browser {
                     kind: EntryKind::Grant });
             }
         }
+        // The hidden home folder lists only the source rows above.
+        if at_top && self.home_hidden(dir) { return out; }
         // A rekordbox export at this folder (the local root, or a stick entered
         // from its USB row) adds the playlist tree as a "rekordbox" row: the
         // way into the stick's lists (ARTIST, TRACK …).
@@ -1480,6 +1500,7 @@ impl Browser {
             return self.db_list(Loc::DbSearch(self.search_query.clone()));
         }
         let Some(dir) = self.stack.iter().rev().find_map(|l| match l { Loc::Fs(p) => Some(p.clone()), _ => None }) else { return Vec::new() };
+        if self.home_hidden(&dir) { return Vec::new(); }
         let mut idx = self.fs_index.borrow_mut();
         if idx.as_ref().map(|(d, _)| d != &dir).unwrap_or(true) {
             let mut files = Vec::new();
@@ -1650,14 +1671,18 @@ impl Browser {
         }
     }
 
-    /// The SOURCE screen's rows: the local library, each mounted stick, then
-    /// each source on PRO DJ LINK (the same rows the LINK list shows).
+    /// The SOURCE screen's rows: the local library (unless hidden), each
+    /// mounted stick, then each source on PRO DJ LINK (the same rows the
+    /// LINK list shows).
     pub fn sources(&self) -> Vec<SourceRow> {
-        let name = self.home.file_name().and_then(|n| n.to_str()).unwrap_or("/").to_string();
-        let mut out = vec![SourceRow {
-            kind: SourceKind::Local, label: name, player: None,
-            path: Some(self.home.clone()), ip: None, rekordbox: media::has_rekordbox(&self.home), info: None,
-        }];
+        let mut out = Vec::new();
+        if !self.hide_local {
+            let label = self.home.file_name().and_then(|n| n.to_str()).unwrap_or("/").to_string();
+            out.push(SourceRow {
+                kind: SourceKind::Local, label, player: None,
+                path: Some(self.home.clone()), ip: None, rekordbox: media::has_rekordbox(&self.home), info: None,
+            });
+        }
         // A row with no path asks the OS for access when opened.
         for m in &self.media {
             let (label, path) = match m.access {
@@ -1944,6 +1969,7 @@ impl Browser {
         let base = self.stack.iter().rposition(|l| matches!(l, Loc::Fs(p) if self.media.iter().any(|m| m.path == *p)))
             .unwrap_or(0);
         let Some(Loc::Fs(root)) = self.stack.get(base) else { return None };
+        if self.home_hidden(root) { return None; }
         Some(BrowsePos {
             root: root.clone(),
             names: self.names.get(base + 1..).map(|n| n.to_vec()).unwrap_or_default(),
@@ -1966,6 +1992,8 @@ impl Browser {
         if !pos.root.is_dir() { return false; }
         let is_mount = self.media.iter().any(|m| m.path == pos.root && m.access == Access::Ready);
         if pos.root != self.home && !is_mount && !pos.root.starts_with(&self.home) { return false; }
+        // A place in the hidden home folder (saved before it was hidden).
+        if self.hide_local && !is_mount { return false; }
         self.stack = vec![Loc::Fs(self.home.clone())];
         if pos.root != self.home { self.stack.push(Loc::Fs(pos.root.clone())); }
         self.names.clear();
@@ -2668,6 +2696,67 @@ pub(crate) mod tests {
         assert_eq!(b.title(), home.path().file_name().unwrap().to_str().unwrap());
         assert_eq!(b.selected_entry().unwrap().name, "Crate", "BACK highlights the folder it left");
         assert!(!b.open_source(rows.len()), "no such row");
+    }
+
+    /// `--hide-local`: the deck's own folder is no source.  SOURCE lists
+    /// only the stick, the top level only the source rows, and neither BACK,
+    /// SEARCH nor a position saved before it was hidden lead into it.
+    #[test]
+    fn hide_local_offers_only_external_sources() {
+        let _env = MEDIA_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = crate::media::tests::tempfile_like::Dir::new("browser-hide-home");
+        std::fs::create_dir_all(home.path().join("etc")).unwrap();
+        std::fs::write(home.path().join("system.mp3"), b"").unwrap();
+        let root = crate::media::tests::tempfile_like::Dir::new("browser-hide-usb");
+        let stick = root.path().join("STICK");
+        std::fs::create_dir_all(stick.join("Crate")).unwrap();
+        std::fs::write(stick.join("Crate").join("t.mp3"), b"").unwrap();
+        std::env::set_var("OPENDECK_MEDIA_DIRS", root.path());
+
+        // Where the browser stood in the home folder last time.
+        let mut shown = Browser::new(home.path(), crate::prodj::LinkState::new(1));
+        shown.selected = shown.entries().iter().position(|e| e.name == "etc").unwrap();
+        shown.enter();
+        let saved = shown.position().expect("a place in the home folder");
+
+        let mut b = Browser::new(home.path(), crate::prodj::LinkState::new(1));
+        b.set_hide_local(true);
+        let rows = b.sources();
+        assert!(rows.iter().all(|r| r.kind != SourceKind::Local), "no local row: {:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());
+        assert_eq!((rows[0].kind, rows[0].path.as_deref()), (SourceKind::Usb, Some(stick.as_path())));
+        assert!(!b.restore(&saved), "a saved place in the hidden folder is not restored");
+
+        // The top level: the source rows, none of the home folder's.
+        b.stack.truncate(1);
+        b.rebuild();
+        let names: Vec<_> = b.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["LINK", "USB: STICK"]);
+        assert!(b.position().is_none(), "the hidden folder is no place to return to");
+
+        // Onto the stick from SOURCE; BACK climbs to the source rows and
+        // stops there.
+        assert!(b.open_source(0));
+        assert_eq!(b.title(), "STICK");
+        b.back();
+        let names: Vec<_> = b.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["LINK", "USB: STICK"]);
+        b.back();
+        let names: Vec<_> = b.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["LINK", "USB: STICK"], "not the parent of the hidden folder");
+
+        // SEARCH from the top finds nothing in the hidden folder; on the
+        // stick it searches the stick.
+        b.begin_search();
+        b.set_search_query("mp3".into());
+        assert!(b.entries().is_empty(), "{:?}", b.entries().iter().map(|e| &e.name).collect::<Vec<_>>());
+        b.back();
+        assert!(b.open_source(0));
+        b.begin_search();
+        b.set_search_query("mp3".into());
+        let names: Vec<_> = b.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["t.mp3"]);
+
+        std::env::remove_var("OPENDECK_MEDIA_DIRS");
     }
 
     // Gated on a serving peer: OPENDECK_TEST_LINK=127.0.0.1 (e.g. `opendeck-serve`

@@ -431,6 +431,8 @@ PLAYLIST, HISTORY, FOLDER, with BPM/KEY columns and each track's preview
 waveform), with rekordbox's grids and cues; anything else browses as
 folders. Pulling the stick is safe: the loaded track is already in memory,
 and if you were browsing the stick the deck goes back to SOURCE.
+`--hide-local` (or `OPENDECK_HIDE_LOCAL=1`) takes the deck's own folder off
+SOURCE and the browser, so only sticks and LINK are offered.
 On a headless Pi install the appliance automount once
 (`sudo deploy/pi/usb-automount/install.sh`, udev + systemd, read-only mounts
 under `/media/usb`), see `docs/reference/raspberry-pi.md`.

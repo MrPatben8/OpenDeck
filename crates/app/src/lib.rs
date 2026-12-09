@@ -1126,6 +1126,7 @@ impl DeckApp {
         settings:     settings::Settings,
     ) -> Self {
         let mut browser = Browser::new(browse_root.as_deref().unwrap_or(&path), std::sync::Arc::clone(&link));
+        browser.set_hide_local(hide_local_env());
         browser.load_positions();
         let loaded = path.is_file().then(|| Load::Local { path: std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()), analyze: None });
         let mut browser = browser;
@@ -5245,6 +5246,7 @@ pub fn desktop_main() -> Result<()> {
             "--faceplate" => std::env::set_var("OPENDECK_FACEPLATE", "1"),
             "--screen-only" => std::env::set_var("OPENDECK_FACEPLATE", "0"),
             "--portrait"  => std::env::set_var("OPENDECK_PORTRAIT", "1"),  // iPad 13" portrait chrome
+            "--hide-local" => std::env::set_var("OPENDECK_HIDE_LOCAL", "1"),
             _ => path = Some(a.into()),
         }
     }
@@ -5274,6 +5276,13 @@ fn a_follow_deck_takes_auto_even_when_given_the_number_it_mirrors() {
     assert_eq!(link_number(Some(2), 1, None), 2, "a playing deck keeps the number it was given");
     assert_eq!(link_number(None, 3, None), 3, "else MENU's");
     assert_eq!(link_number(Some(2), 1, Some(2)), 0, "Overdeck's deck 2 mirroring player 2: AUTO");
+}
+
+/// OPENDECK_HIDE_LOCAL=1 (`--hide-local`): the deck's own filesystem is no
+/// source; SOURCE and BROWSE offer only USB sticks and PRO DJ LINK.  For an
+/// appliance, whose disk is the OS, not a music library.
+fn hide_local_env() -> bool {
+    std::env::var("OPENDECK_HIDE_LOCAL").map(|v| v == "1").unwrap_or(false)
 }
 
 /// OPENDECK_FOLLOW=N: the Link player to mirror.

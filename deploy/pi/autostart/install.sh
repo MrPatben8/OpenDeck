@@ -15,6 +15,11 @@
 #       --touch-rotate 180 turns the touch screen's input by 90/180/270
 #       degrees (clockwise) to match a panel rotated in its own on-screen
 #       menu; 0 takes the rotation off again.
+#       --vnc shares the deck's screen over VNC (wayvnc), clicks and keys
+#       included, for remote viewing and control from the local network
+#       (macOS Screen Sharing: vnc://<deck>, needs wayvnc 0.10 or later).
+#       The first run makes a random password in ~/.config/wayvnc/config
+#       and prints it.
 #
 #   deploy/pi/autostart/install.sh --desktop [path/to/opendeck]
 #       Keep the desktop: log it in automatically and start OpenDeck
@@ -32,13 +37,14 @@ cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
 bindir="$HOME/.local/bin"
 user=$(id -un)
 
-mode=kiosk; card=""; bin=""; splash=1; screen=""; touch_rotate=""
+mode=kiosk; card=""; bin=""; splash=1; screen=""; touch_rotate=""; vnc=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --touch-rotate) touch_rotate="${2:?--touch-rotate needs 0, 90, 180 or 270}"; shift ;;
         --desktop) mode=desktop ;;
         --remove)  mode=remove ;;
         --no-splash) splash=0 ;;
+        --vnc)     vnc=1 ;;
         --screen)  screen="${2:?--screen needs a connector (ls /sys/class/drm: DSI-1, HDMI-A-1, ...)}"; shift ;;
         --audio)   card="${2:?--audio needs a card name (see: aplay -l)}"; shift ;;
         -*)        echo "unknown option $1"; exit 1 ;;
@@ -50,7 +56,9 @@ done
 if [ "$mode" = remove ]; then
     rm -f "$cfg/autostart/opendeck.desktop" "$bindir/opendeck-session"
     if [ -e /etc/systemd/system/opendeck.service ]; then
+        sudo systemctl disable --now opendeck-vnc.service 2>/dev/null || true
         sudo systemctl disable opendeck.service 2>/dev/null || true
+        sudo rm -f /etc/systemd/system/opendeck-vnc.service
         sudo rm -f /etc/systemd/system/opendeck.service /etc/pam.d/opendeck; sudo rm -rf /usr/share/icons/opendeck-blank /usr/share/opendeck/xcursor
         sudo rmdir /usr/share/opendeck 2>/dev/null || true
         sudo rm -f /etc/udev/rules.d/99-opendeck-touch.rules
@@ -220,10 +228,40 @@ else
     echo "NOTE: no ../usb-automount next to this folder; USB sticks will not mount"
 fi
 
+# Remote screen (--vnc): wayvnc on the deck's cage session, on port 5900 of
+# every interface, behind a password.  macOS Screen Sharing answers a
+# non-Apple server with RFB 3.3, where the only login is classic VNC (DES)
+# auth: wayvnc 0.10 / neatvnc 1.0 or later offer it with allow_broken_crypto
+# and no username (DES has none, and uses the first 8 characters of the
+# password).  Older wayvnc (Debian trixie has 0.9) turns Screen Sharing away
+# with "Unsupported version"; other VNC viewers still work there.
+# relax_encryption keeps the session unencrypted after the login, as those
+# clients expect.  An existing config is kept.
+if [ "$vnc" = 1 ]; then
+    command -v wayvnc >/dev/null || sudo apt-get install -y --no-install-recommends wayvnc
+    wv=$(wayvnc --version 2>/dev/null | sed -n 's/^wayvnc: //p')
+    case "$wv" in 0.[0-9]|0.[0-9].*) echo "NOTE: wayvnc $wv is older than 0.10: macOS Screen Sharing will not connect (other VNC viewers will)" ;; esac
+    vnccfg="$HOME/.config/wayvnc/config"
+    if [ ! -e "$vnccfg" ]; then
+        install -d -m 700 "$(dirname "$vnccfg")"
+        vncpw=$(tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 8)
+        (umask 077; printf 'address=0.0.0.0\nport=5900\nenable_auth=true\nrelax_encryption=true\nallow_broken_crypto=true\npassword=%s\n' "$vncpw" > "$vnccfg")
+        echo "VNC password: $vncpw (kept in $vnccfg)"
+    fi
+    sed -e "s|@USER@|$user|" -e "s|@UID@|$(id -u)|" "$here/opendeck-vnc.service" \
+        | sudo tee /etc/systemd/system/opendeck-vnc.service >/dev/null
+fi
+
 sudo systemctl daemon-reload
 sudo systemctl enable opendeck.service
+if [ "$vnc" = 1 ]; then
+    sudo systemctl enable opendeck-vnc.service
+    vncnote=", screen shared over VNC on port 5900"
+    # Running deck: share it now; otherwise it starts with the deck.
+    if systemctl is-active -q opendeck.service; then sudo systemctl restart opendeck-vnc.service; fi
+fi
 # No desktop at boot: it would fight the deck for the screen.
 sudo systemctl set-default multi-user.target
-echo "installed: opendeck.service runs $bin fullscreen at boot ($sound${screen:+, on $screen only}${touch_rotate:+, touch rotated $touch_rotate°})."
+echo "installed: opendeck.service runs $bin fullscreen at boot ($sound${screen:+, on $screen only}${touch_rotate:+, touch rotated $touch_rotate°}${vncnote:-})."
 echo "settings: /etc/default/opendeck   log: journalctl -u opendeck -f   stop for maintenance: sudo systemctl stop opendeck"
 echo "Q or a crash restarts the deck.  Reboot to try: sudo reboot"
